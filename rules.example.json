@@ -1,0 +1,17 @@
+{
+  "cpe_prefixes": [],
+  "maven_group_overrides": {},
+  "cve_overrides": [
+    {
+      "id": "EXAMPLE-NETTY-VEX",
+      "enabled": false,
+      "cve": "CVE-2025-55163",
+      "artifact_regex": "^netty-(codec-http2|codec-http|handler|codec|common)$",
+      "classification": "RH_VEX_NOT_AFFECTED",
+      "justification": "vulnerable_code_not_present",
+      "vex_url": "https://security.access.redhat.com/data/csaf/v2/vex/2025/cve-2025-55163.json",
+      "rhsa_url": "",
+      "notes": "Example override. Leave cpe_prefixes empty for automatic per-app Red Hat product detection."
+    }
+  ]
+}
