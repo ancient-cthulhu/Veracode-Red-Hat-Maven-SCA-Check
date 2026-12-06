@@ -2,7 +2,7 @@
 
 > **Language:** English | [Español](README.es.md)
 
-`script.py` enriches and streamlines triage of **Veracode SCA Upload & Scan** findings on **Red Hat enterprise Maven distributions** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ Streams/Broker, Data Grid, and related runtimes). In one idempotent pass per application it cross-references SCA Upload & Scan findings against **Red Hat CSAF VEX**, **Red Hat Security Data API (Hydra)**, **GitHub Advisories**, **OSV.dev**, and optional curated JSON rules-producing an auditable read-only `dry-run` report and structured action plan, and optionally posting vendor evidence comments or mitigation workflows via the official Veracode SCA Annotations REST API.
+`script.py` enriches and streamlines triage of **Veracode SCA Upload & Scan** findings on **Red Hat enterprise Maven distributions** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ Streams/Broker, Data Grid, and related runtimes). In one idempotent pass per application it cross-references SCA Upload & Scan findings against **Red Hat CSAF VEX**, **Red Hat Security Data API (Hydra)**, **GitHub Advisories**, **OSV.dev**, and optional curated JSON rules, producing an auditable read-only `dry-run` report and structured action plan, and optionally posting vendor evidence comments or mitigation workflows via the official Veracode SCA Annotations REST API.
 
 > Community tool, not officially supported by Veracode.
 
@@ -10,7 +10,7 @@
 
 ## Before You Run: Critical Caveats
 
-Read these before your first write run (`--mode comment` / `propose` / `approve`)-they prevent unintended scope or permission errors:
+Read these before your first write run (`--mode comment` / `propose` / `approve`), as they prevent unintended scope or permission errors:
 
 1. **SCA Upload & Scan only:** This tool targets **SCA Upload & Scan** findings (`component_id` + `cve_name`) via `/srcclr/v3/applications/{appGuid}/sca_annotations`. SCA Agent-Based findings are automatically skipped.
 2. **Annotations are application-scoped:** Veracode SCA Upload & Scan annotations apply at the **Application Profile** level per `(component_id, cve_name)`. Passing `--include-sandbox` inspects sandbox findings too, and mutations are deduplicated per `(app_guid, component_id, cve_name)`.
