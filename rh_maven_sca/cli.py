@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -17,6 +18,32 @@ from .veracode_client import (
 
 VALID_MODES = ("dry-run", "comment", "propose", "approve", "propose-and-approve")
 VALID_MITIGATION_ACTIONS = ("FP", "BYENV", "BYDESIGN", "ACCEPTRISK")
+RE_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def parse_apps_file(path: Path) -> tuple[list[str], list[str]]:
+    guids: list[str] = []
+    names: list[str] = []
+    seen_guids: set[str] = set()
+    seen_names: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if RE_UUID.match(line):
+            key = line.lower()
+            if key not in seen_guids:
+                seen_guids.add(key)
+                guids.append(line)
+        else:
+            key = line.lower()
+            if key not in seen_names:
+                seen_names.add(key)
+                names.append(line)
+    return guids, names
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     app_grp.add_argument(
         "--app-guid",
         help="Single Veracode application GUID.",
+    )
+    app_grp.add_argument(
+        "--apps-file",
+        help="File with one Veracode application GUID or exact name per line (# comments and blank lines ignored).",
     )
     scope.add_argument(
         "--max-apps",
@@ -254,6 +285,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Error: --page-size must be between 1 and 500.", file=sys.stderr)
         return 2
 
+    apps_file_guids: list[str] = []
+    apps_file_names: list[str] = []
+    if args.apps_file:
+        apps_file_path = Path(args.apps_file).resolve()
+        if not apps_file_path.is_file():
+            print(f"Error: --apps-file not found: {apps_file_path}", file=sys.stderr)
+            return 2
+        try:
+            apps_file_guids, apps_file_names = parse_apps_file(apps_file_path)
+        except OSError as exc:
+            print(f"Error reading --apps-file: {exc}", file=sys.stderr)
+            return 2
+        if not apps_file_guids and not apps_file_names:
+            print(f"Error: --apps-file contains no application entries: {apps_file_path}", file=sys.stderr)
+            return 2
+
     from_plan_path: Optional[Path] = None
     if args.from_plan:
         from_plan_path = Path(args.from_plan).resolve()
@@ -342,11 +389,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         if from_plan_path is not None:
             if effective_plan.resolve() == from_plan_path.resolve():
                 effective_plan = output_csv.with_name(f"{output_csv.stem}_{config.mode}_executed_plan.json")
-            app_names_filter = (
-                frozenset(n.strip().lower() for n in args.app_name.split(",") if n.strip())
-                if args.app_name
-                else None
-            )
+            app_names_filter: Optional[frozenset[str]] = None
+            app_guids_filter: Optional[frozenset[str]] = None
+            if args.app_name:
+                app_names_filter = frozenset(n.strip().lower() for n in args.app_name.split(",") if n.strip())
+            elif args.apps_file:
+                if apps_file_guids:
+                    app_guids_filter = frozenset(g.lower() for g in apps_file_guids)
+                if apps_file_names:
+                    app_names_filter = frozenset(n.lower() for n in apps_file_names)
             print(f"Veracode API Base : {base_url}")
             print(f"Mode              : {config.mode} (from reviewed plan: {from_plan_path})")
             try:
@@ -355,6 +406,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     output_csv=output_csv,
                     plan_json=effective_plan,
                     app_guid_filter=args.app_guid.strip() if args.app_guid else None,
+                    app_guids_filter=app_guids_filter,
                     app_names_filter=app_names_filter,
                 )
             except (ValueError, OSError) as exc:
@@ -364,6 +416,38 @@ def main(argv: Optional[list[str]] = None) -> int:
             try:
                 if args.app_guid:
                     applications = [client.get_application(args.app_guid.strip())]
+                elif args.apps_file:
+                    resolved_by_guid: dict[str, dict[str, object]] = {}
+                    for guid in apps_file_guids:
+                        try:
+                            app_obj = client.get_application(guid)
+                            resolved_by_guid[str(app_obj["guid"])] = app_obj
+                        except VeracodeApiError as exc:
+                            if exc.status_code == 404:
+                                print(f"Warning: requested application GUID not found: {guid}", file=sys.stderr)
+                            else:
+                                raise
+                    if apps_file_names:
+                        named_apps = client.list_applications(
+                            app_names=apps_file_names,
+                            page_size=args.page_size,
+                        )
+                        matched_names = {
+                            ((a.get("profile") or {}).get("name") or "").strip().lower()
+                            for a in named_apps
+                        }
+                        missing = [n for n in apps_file_names if n.lower() not in matched_names]
+                        if missing:
+                            print(
+                                f"Warning: requested application name(s) not found: {', '.join(missing)}",
+                                file=sys.stderr,
+                            )
+                        for app_obj in named_apps:
+                            resolved_by_guid[str(app_obj["guid"])] = app_obj
+                    applications = list(resolved_by_guid.values())
+                    applications.sort(key=lambda a: ((a.get("profile") or {}).get("name") or "").lower())
+                    if args.max_apps is not None:
+                        applications = applications[:args.max_apps]
                 else:
                     app_names = (
                         [n.strip() for n in args.app_name.split(",") if n.strip()]

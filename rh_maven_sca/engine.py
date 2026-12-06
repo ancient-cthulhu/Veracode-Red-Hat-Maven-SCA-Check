@@ -940,6 +940,7 @@ class RedHatMavenScaTriager:
         plan_json: Optional[Path] = None,
         recon_csv: Optional[Path] = None,
         app_guid_filter: Optional[str] = None,
+        app_guids_filter: Optional[frozenset[str]] = None,
         app_names_filter: Optional[frozenset[str]] = None,
     ) -> tuple[RunSummary, list[EvaluatedFindingRow], list[ReconciliationRow]]:
         raw_plan = json.loads(input_plan_path.read_text(encoding="utf-8"))
@@ -947,16 +948,21 @@ class RedHatMavenScaTriager:
             raise ValueError(f"Invalid plan JSON structure in {input_plan_path}")
         raw_actions = raw_plan["actions"]
 
+        has_app_filter = bool(app_guid_filter or app_guids_filter or app_names_filter)
         filtered_items: list[dict[str, Any]] = []
         for item in raw_actions:
             if not isinstance(item, dict) or item.get("skip") is True:
                 continue
             app_guid = str(item.get("app_guid") or "").strip()
             app_name = str(item.get("app_name") or app_guid).strip()
-            if app_guid_filter and app_guid != app_guid_filter:
-                continue
-            if app_names_filter and app_name.lower() not in app_names_filter:
-                continue
+            if has_app_filter:
+                guid_match = (
+                    (app_guid_filter is not None and app_guid.lower() == app_guid_filter.lower())
+                    or (app_guids_filter is not None and app_guid.lower() in app_guids_filter)
+                )
+                name_match = app_names_filter is not None and app_name.lower() in app_names_filter
+                if not (guid_match or name_match):
+                    continue
             filtered_items.append(item)
 
         app_guids = sorted({str(a.get("app_guid") or "").strip() for a in filtered_items if a.get("app_guid")})
