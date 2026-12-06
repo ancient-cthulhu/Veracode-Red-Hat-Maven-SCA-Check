@@ -2,7 +2,7 @@
 
 > **Idioma:** [English](README.md) | Español
 
-`script.py` enriquece y agiliza el triaje de hallazgos de **Veracode SCA Upload & Scan** en **distribuciones Maven empresariales de Red Hat** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ Streams/Broker, Data Grid y otros runtimes). En una pasada idempotente por aplicación cruza los hallazgos de SCA Upload & Scan contra **Red Hat CSAF VEX**, **Red Hat Security Data API (Hydra)**, **GitHub Advisories**, **OSV.dev** y reglas JSON opcionales—generando un reporte auditable de solo lectura (`dry-run`) con su plan estructurado, y permitiendo opcionalmente publicar comentarios con evidencia del proveedor o flujos de mitigación mediante la API REST oficial de SCA Annotations de Veracode.
+`script.py` enriquece y agiliza el triaje de hallazgos de **Veracode SCA Upload & Scan** en **distribuciones Maven empresariales de Red Hat** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ Streams/Broker, Data Grid y otros runtimes). En una pasada idempotente por aplicación cruza los hallazgos de SCA Upload & Scan contra **Red Hat CSAF VEX**, **Red Hat Security Data API (Hydra)**, **GitHub Advisories**, **OSV.dev** y reglas JSON opcionales-generando un reporte auditable de solo lectura (`dry-run`) con su plan estructurado, y permitiendo opcionalmente publicar comentarios con evidencia del proveedor o flujos de mitigación mediante la API REST oficial de SCA Annotations de Veracode.
 
 > Herramienta comunitaria, no soportada oficialmente por Veracode.
 
