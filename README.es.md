@@ -55,11 +55,11 @@ pip install --no-deps -r requirements.txt
    export GITHUB_TOKEN="ghp_..."
    ```
 
-2. **Dry run (solo lectura):** Evalúa los hallazgos y genera `rh_audit.csv`, `rh_audit_plan.json` y `rh_audit_reconciliation.csv` sin modificar nada en Veracode.
+2. **Dry run (solo lectura):** Evalúa los hallazgos y genera `rh_audit.csv`, `rh_audit_plan.json` y `rh_audit_reconciliation.csv` sin modificar nada en Veracode. Puedes acotar el alcance con `--apps-file` (un nombre o GUID por línea, admite comentarios `#`) o `--max-apps`:
 
    ```bash
    python script.py \
-     --max-apps 5 \
+     --apps-file apps.txt \
      --include-non-matched \
      --output rh_audit.csv \
      --excel-bom
@@ -101,6 +101,16 @@ pip install --no-deps -r requirements.txt
 -----
 
 ## Cómo funciona (orden de ejecución)
+
+```mermaid
+flowchart LR
+  A["APIs de Veracode<br/>Findings v2 + SBOM v1<br/>+ SCA Annotations"] --> B["Parsear JARs +<br/>Detectar CPEs Red Hat"]
+  B --> C["Validar Evidencia<br/>Red Hat CSAF VEX / Hydra<br/>+ OSV.dev / GHSA"]
+  C --> D["Salida Dry Run<br/>CSV + plan.json<br/>+ Reconciliacion CSV"]
+  D --> E["Revisar plan.json<br/>excluir o ajustar filas"]
+  E --> F["Ejecutar --from-plan<br/>comment / propose / approve<br/>via SCA Annotations API"]
+  C -.-> G["Guardia: known_affected<br/>CONFLICT_AFFECTED_IN_VEX<br/>omitido para revision manual"]
+```
 
 1. **Validación al inicio:** Resuelve credenciales Veracode, detecta automáticamente la región (`api.veracode.com`, `api.veracode.eu` o `api.veracode.us`) desde el prefijo del API ID y valida conectividad con `GET /healthcheck/status`.
 2. **Lectura de aplicación e inventario (por app):**
@@ -161,8 +171,9 @@ veracode_api_key_secret = YOUR_API_KEY_SECRET
 
 |Flag|Default|Descripción|
 |---|---|---|
-|`--app-name NAMES`|-|Nombres exactos de apps separados por coma (insensible a mayúsculas; excluyente con `--app-guid`).|
-|`--app-guid GUID`|-|GUID de una aplicación específica.|
+|`--app-name NAMES`|-|Nombres exactos de apps separados por coma (insensible a mayúsculas; excluyente con `--app-guid` y `--apps-file`).|
+|`--app-guid GUID`|-|GUID de una aplicación específica (excluyente con `--app-name` y `--apps-file`).|
+|`--apps-file FILE`|-|Archivo con un GUID o nombre exacto de aplicación por línea (ignora líneas vacías y comentarios `#`; funciona en modo live y con `--from-plan`).|
 |`--max-apps N`|-|Limita el número total de aplicaciones procesadas.|
 |`--include-sandbox`|False|Incluye hallazgos SCA de sandboxes (mutaciones deduplicadas por app).|
 |`--include-closed`|False|Incluye hallazgos `CLOSED` en la evaluación.|
