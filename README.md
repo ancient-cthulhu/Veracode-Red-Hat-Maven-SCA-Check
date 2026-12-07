@@ -55,11 +55,11 @@ pip install --no-deps -r requirements.txt
    export GITHUB_TOKEN="ghp_..."
    ```
 
-2. **Dry run (read-only):** Evaluates findings and writes `rh_audit.csv`, `rh_audit_plan.json`, and `rh_audit_reconciliation.csv` without modifying Veracode.
+2. **Dry run (read-only):** Evaluates findings and writes `rh_audit.csv`, `rh_audit_plan.json`, and `rh_audit_reconciliation.csv` without modifying Veracode. Scope by `--apps-file` (one app name or GUID per line, `#` comments allowed) or `--max-apps`:
 
    ```bash
    python script.py \
-     --max-apps 5 \
+     --apps-file apps.txt \
      --include-non-matched \
      --output rh_audit.csv \
      --excel-bom
@@ -101,6 +101,16 @@ pip install --no-deps -r requirements.txt
 -----
 
 ## How It Works (Execution Order)
+
+```mermaid
+flowchart LR
+  A["Veracode APIs<br/>Findings v2 + SBOM v1<br/>+ SCA Annotations"] --> B["Parse JARs +<br/>Detect Red Hat CPEs"]
+  B --> C["Cross-Check Evidence<br/>Red Hat CSAF VEX / Hydra<br/>+ OSV.dev / GHSA"]
+  C --> D["Dry Run Output<br/>CSV + plan.json<br/>+ Reconciliation CSV"]
+  D --> E["Review plan.json<br/>edit or skip entries"]
+  E --> F["Execute --from-plan<br/>comment / propose / approve<br/>via SCA Annotations API"]
+  C -.-> G["Guardrail: known_affected<br/>CONFLICT_AFFECTED_IN_VEX<br/>skipped for manual review"]
+```
 
 1. **Startup validation:** Resolves Veracode credentials, auto-detects the region (`api.veracode.com`, `api.veracode.eu`, or `api.veracode.us`) from the API ID prefix, and verifies connectivity via `GET /healthcheck/status`.
 2. **Application & inventory fetch (per app):**
@@ -161,8 +171,9 @@ veracode_api_key_secret = YOUR_API_KEY_SECRET
 
 |Flag|Default|Description|
 |---|---|---|
-|`--app-name NAMES`|-|Comma-separated exact application names (case-insensitive; mutually exclusive with `--app-guid`).|
-|`--app-guid GUID`|-|Single Veracode application GUID.|
+|`--app-name NAMES`|-|Comma-separated exact application names (case-insensitive; mutually exclusive with `--app-guid` and `--apps-file`).|
+|`--app-guid GUID`|-|Single Veracode application GUID (mutually exclusive with `--app-name` and `--apps-file`).|
+|`--apps-file FILE`|-|File with one Veracode application GUID or exact name per line (`#` comments and blank lines ignored; works with both live runs and `--from-plan`).|
 |`--max-apps N`|-|Limit total applications processed.|
 |`--include-sandbox`|False|Also inspect sandbox SCA findings (mutations deduplicated per app).|
 |`--include-closed`|False|Include `CLOSED` findings in evaluation.|
