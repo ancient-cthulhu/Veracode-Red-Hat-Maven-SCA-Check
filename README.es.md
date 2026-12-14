@@ -2,274 +2,249 @@
 
 > **Idioma:** [English](README.md) | Español
 
-`script.py` enriquece y agiliza el triaje de hallazgos de **Veracode SCA Upload & Scan** en **distribuciones Maven de Red Hat** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ Streams/Broker, Data Grid y otros runtimes). En una pasada idempotente por aplicación cruza los hallazgos de SCA Upload & Scan contra **Red Hat CSAF VEX**, **Red Hat Security Data API (Hydra)**, **GitHub Advisories**, **OSV.dev** y reglas JSON opcionales, generando un reporte auditable de solo lectura (`dry-run`) con su plan estructurado, y permitiendo opcionalmente publicar comentarios con evidencia del proveedor o flujos de mitigación mediante la API REST oficial de SCA Annotations de Veracode.
+`script.py` hace el triaje de hallazgos de **Veracode SCA Upload & Scan** en **builds Maven de Red Hat** (Red Hat build of Quarkus, Apache Camel, JBoss EAP, Keycloak/RHBK, AMQ, Data Grid y runtimes relacionados). Para cada hallazgo en un JAR `*.redhat-*` consulta el **feed CSAF VEX de Red Hat** y **OSV.dev**, genera un reporte de solo lectura y un plan de acción revisable, y puede publicar comentarios con evidencia o mitigaciones mediante la API REST de SCA Annotations de Veracode.
 
 > Herramienta comunitaria, no soportada oficialmente por Veracode.
 
------
-
-## Antes de ejecutar: consideraciones clave
-
-Revisa estos puntos antes de tu primera ejecución de escritura (`--mode comment` / `propose` / `approve`) para evitar errores de permisos o alcance inesperado:
-
-1. **Solo SCA Upload & Scan:** Esta herramienta trabaja sobre hallazgos de **SCA Upload & Scan** (`component_id` + `cve_name`) vía `/srcclr/v3/applications/{appGuid}/sca_annotations`. Los hallazgos de SCA Agent-Based se omiten automáticamente.
-2. **Las anotaciones aplican a nivel de aplicación:** En Veracode SCA Upload & Scan las anotaciones se aplican a nivel de **Application Profile** por par `(component_id, cve_name)`. Con `--include-sandbox` también se inspeccionan sandboxes y las mutaciones se deduplican por `(app_guid, component_id, cve_name)`.
-3. **Usa el flujo en dos fases (`--from-plan`) para despliegues revisados:** Ejecuta primero `--mode dry-run`, revisa el CSV y `*_plan.json` (agrega `"skip": true` o elimina cualquier entrada que quieras excluir) y luego ejecuta `--mode comment` / `propose` / `approve` con `--from-plan` para escribir **únicamente** lo revisado.
-4. **Roles distintos para proponer vs. aprobar mitigaciones:** `--mode comment` y `--mode propose` requieren `Results API` (o usuario UI `Reviewer` / `Security Lead`). `--mode approve` y `--mode propose-and-approve` requieren `Mitigation API` (o usuario UI `Mitigation Approver`).
-5. **Auto-detección vía SBOM vs. `--cpe-prefix`:** Por defecto la herramienta consulta la API de SBOM CycloneDX de Veracode (`GET /srcclr/sbom/v1/targets/{appGuid}/cyclonedx?type=application&vulnerability=false`) para detectar los CPEs de productos Red Hat incluso cuando los JARs del framework tienen 0 CVEs. Si la cuenta no tiene acceso al SBOM (HTTP 403/404), cae automáticamente a detección por hallazgos; usa `--cpe-prefix` (ej. `--cpe-prefix cpe:/a:redhat:quarkus:3`) si quieres fijar streams manualmente.
-6. **Nunca mitiga componentes marcados como afectados:** Si Red Hat CSAF VEX o Security Data API marcan el artefacto o stream como `known_affected` / `Affected` / `Fix deferred` / `Will not fix` (sin versión `fixed` aplicable), el hallazgo queda marcado como `CONFLICT_AFFECTED_IN_VEX` y se omite.
-7. **Idempotencia de comentarios standalone con ledger local:** `GET /sca_annotations` devuelve únicamente las listas `proposed`, `approved` y `rejected`. Para evitar duplicar comentarios en hallazgos sin mitigación, `--mode comment` registra cada `(app_guid, component_id, cve_name)` comentado en `<cache_dir>/commented_ledger.json`. Conserva `--cache-dir` entre ejecuciones (o usa `--force` para forzar).
-8. **Límite de GitHub Advisories API:** Las llamadas sin autenticar a `api.github.com/advisories` (usadas solo cuando el `groupId` Maven de un JAR con versión discrepante no viene en el path ni en el VEX) tienen un límite de 60 req/h. Define `GITHUB_TOKEN` para subirlo a 5,000 req/h en la primera corrida grande; las respuestas se cachean por CVE.
-9. **Haz piloto primero con `--max-apps` y `--max-mutations`:** Valida credenciales y formato de comentarios en un alcance pequeño (ej. `--max-apps 5` en `dry-run` y `--max-mutations 3` en `--mode comment`) antes de correr sobre todo el portafolio.
+- **Solo mitiga con evidencia sobre el JAR exacto.** Un build `fixed` de Red Hat igual o anterior al build del JAR en la misma versión upstream, o OSV mostrando que Veracode asoció otra versión upstream. Las declaraciones "not affected" de Red Hat describen sus propios productos, así que se reportan para revisión y nunca se mitigan.
+- **Nunca contradice a una persona.** Solo aprueba propuestas hechas por la propia herramienta (marcador `[RH-VEX-AUTO]` y la misma razón). Nunca toca un hallazgo rechazado, y `--force` no cambia ninguna de las dos reglas.
+- **Escrituras en dos fases.** El plan de `dry-run` muestra exactamente lo que haría una ejecución de escritura. `--from-plan` ejecuta solo los ítems revisados y vuelve a comprobar cada uno en vivo antes de escribir.
+- **Los fallos se ven.** Una app que falla, una caída de las fuentes de evidencia o una escritura fallida se reportan por fila, los archivos se escriben igual y la ejecución termina con código `1`.
 
 -----
 
-## Requisitos
+## Antes de ejecutar
 
-|Requisito|Necesario para|
-|---|---|
-|Python 3.9+|Siempre|
-|`requests`, `veracode-api-signing`|Siempre|
-|Credenciales Veracode (`Results API` o `Reviewer`/`Security Lead`)|`dry-run`, `comment`, `propose`|
-|Rol Veracode `Mitigation API` o `Mitigation Approver`|`approve`, `propose-and-approve`|
-|HTTPS saliente a `api.veracode.{com,eu,us}`|Siempre|
-|HTTPS saliente a `security.access.redhat.com`, `access.redhat.com`, `api.osv.dev`, `api.github.com`|Validación en vivo (no necesario con `--offline` + caché local / `--rules`)|
-|`GITHUB_TOKEN` *(opcional)*|Ampliar la cuota de GitHub Advisories API de 60 a 5,000 req/h|
+1. **Solo SCA Upload & Scan.** Los hallazgos se leen con `scan_type=SCA&sca_scan_mode=UPLOAD`. Los hallazgos de agente se omiten.
+2. **Las anotaciones son a nivel de aplicación**, por `(component_id, cve_name)`. Con `--include-sandbox`, los hallazgos que solo existen en un sandbox se reportan pero nunca se escriben (`SANDBOX_ONLY`); Veracode no permite mitigar SCA en sandboxes.
+3. **Revisa antes de escribir.** Ejecuta `--mode dry-run`, revisa el CSV y `*_plan.json` (pon `"skip": true` para excluir un ítem) y luego ejecuta el modo de escritura con `--from-plan`.
+4. **Roles.** Leer, `comment` y `propose` requieren `Results API` (UI: `Reviewer` / `Security Lead`). `approve` requiere `Mitigation API` (UI: `Mitigation Approver`). `propose-and-approve` requiere ambos.
+5. **Detección de producto.** La herramienta lee el SBOM CycloneDX de la app para identificar el producto Red Hat y su versión menor (ej. `cpe:/a:redhat:quarkus:3.20`), aunque los JARs del framework no tengan CVEs. Sin acceso al SBOM (HTTP 403/404) usa los hallazgos; `--cpe-prefix` fija el stream.
+6. **Haz un piloto.** Prueba `--max-apps 5` en dry-run y luego `--max-mutations 3` en un modo de escritura.
+
+-----
+
+## Instalación
 
 ```bash
 pip install --no-deps -r requirements.txt
 ```
 
-`--no-deps` evita instalar `httpie` desde `veracode-api-signing`, ya que esta herramienta no lo utiliza.
+Python 3.9+. `--no-deps` evita instalar `httpie`, que `veracode-api-signing` declara pero esta herramienta no usa; `requirements.txt` lista todos los paquetes necesarios.
+
+Red: `api.veracode.{com,eu,us}`, `security.access.redhat.com` y `api.osv.dev` (OSV solo se consulta para un build de Red Hat cuya versión en Veracode difiere de su versión upstream).
 
 -----
 
 ## Inicio rápido
 
-1. **Configura tus credenciales** (en `~/.veracode/credentials` o variables de entorno):
+```bash
+# Credenciales: ~/.veracode/credentials o variables de entorno
+export VERACODE_API_KEY_ID="tu_api_id"
+export VERACODE_API_KEY_SECRET="tu_api_secret"
 
-   ```bash
-   export VERACODE_API_KEY_ID="tu_api_id"
-   export VERACODE_API_KEY_SECRET="tu_api_secret"
-   # Opcional: amplía la cuota de GitHub Advisories en la primera corrida
-   export GITHUB_TOKEN="ghp_..."
-   ```
+# 1. Ejecución de solo lectura: genera rh_audit.csv, rh_audit_plan.json, rh_audit_reconciliation.csv
+python script.py --apps-file apps.txt --include-non-matched --output rh_audit.csv --excel-bom
 
-2. **Dry run (solo lectura):** Evalúa los hallazgos y genera `rh_audit.csv`, `rh_audit_plan.json` y `rh_audit_reconciliation.csv` sin modificar nada en Veracode. Puedes acotar el alcance con `--apps-file` (un nombre o GUID por línea, admite comentarios `#`) o `--max-apps`:
+# 2. Piloto de comentarios sobre el plan revisado
+python script.py --mode comment --from-plan rh_audit_plan.json --max-mutations 3 --output rh_comment_pilot.csv
 
-   ```bash
-   python script.py \
-     --apps-file apps.txt \
-     --include-non-matched \
-     --output rh_audit.csv \
-     --excel-bom
-   ```
+# 3. Proponer mitigaciones FP sobre el plan revisado
+python script.py --mode propose --mitigation-action FP --from-plan rh_audit_plan.json --output rh_propose.csv
 
-3. **Revisa `rh_audit.csv` y `rh_audit_plan.json`:** Verifica `Classification`, `Veracode Version` vs. `Real Artifact Version`, `VEX URL`, `RHSA URL`, `OSV Vuln ID` y `Comment Text`. Para excluir cualquier fila antes de escribir, bórrala de `rh_audit_plan.json` o agrega `"skip": true`.
+# 4. Aprobar las propuestas de la herramienta (Mitigation Approver)
+python script.py --mode approve --from-plan rh_audit_plan.json --output rh_approve.csv
+```
 
-4. **Piloto de comentarios sobre el plan revisado (`--max-mutations 3`):**
-
-   ```bash
-   python script.py \
-     --mode comment \
-     --from-plan rh_audit_plan.json \
-     --max-mutations 3 \
-     --output rh_comment_pilot.csv
-   ```
-
-5. **Proponer mitigaciones (`FP` por defecto) sobre el plan revisado:**
-
-   ```bash
-   python script.py \
-     --mode propose \
-     --mitigation-action FP \
-     --from-plan rh_audit_plan.json \
-     --output rh_propose_out.csv
-   ```
-
-6. **Aprobar mitigaciones propuestas** *(requiere `Mitigation Approver` / `Mitigation API`)*:
-
-   ```bash
-   python script.py \
-     --mode approve \
-     --from-plan rh_audit_plan.json \
-     --output rh_approve_out.csv
-   ```
-
-> **¿Ejecución programada desatendida?** Todos los modos también funcionan en vivo sin `--from-plan` (incluido `--mode propose-and-approve` para ejecutar `FP` → `APPROVE` en dos pasos).
+`apps.txt` tiene un nombre o GUID de aplicación por línea (se permiten comentarios `#`; UTF-8 o UTF-16 con BOM). Todos los modos funcionan también en vivo sin `--from-plan`, incluido `propose-and-approve` (FP y luego APPROVE).
 
 -----
 
-## Cómo funciona (orden de ejecución)
+## Cómo funciona
 
 ```mermaid
 flowchart LR
-  A["APIs de Veracode<br/>Findings v2 + SBOM v1<br/>+ SCA Annotations"] --> B["Parsear JARs +<br/>Detectar CPEs Red Hat"]
-  B --> C["Validar Evidencia<br/>Red Hat CSAF VEX / Hydra<br/>+ OSV.dev / GHSA"]
-  C --> D["Salida Dry Run<br/>CSV + plan.json<br/>+ Reconciliacion CSV"]
-  D --> E["Revisar plan.json<br/>excluir o ajustar filas"]
-  E --> F["Ejecutar --from-plan<br/>comment / propose / approve<br/>via SCA Annotations API"]
-  C -.-> G["Guardia: known_affected<br/>CONFLICT_AFFECTED_IN_VEX<br/>omitido para revision manual"]
+  A["APIs de Veracode<br/>Findings v2 + SBOM<br/>+ SCA Annotations"] --> B["Análisis de JARs +<br/>detección de productos<br/>Red Hat"]
+  B --> C["Evidencia<br/>feed CSAF VEX de Red Hat<br/>+ OSV.dev"]
+  C --> D["Dry run<br/>CSV + plan.json<br/>+ CSV de reconciliación"]
+  D --> E["Revisión de plan.json"]
+  E --> F["--from-plan<br/>comment / propose / approve"]
 ```
 
-1. **Validación al inicio:** Resuelve credenciales Veracode, detecta automáticamente la región (`api.veracode.com`, `api.veracode.eu` o `api.veracode.us`) desde el prefijo del API ID y valida conectividad con `GET /healthcheck/status`.
-2. **Lectura de aplicación e inventario (por app):**
-   - Consulta anotaciones SCA existentes vía `GET /srcclr/v3/applications/{appGuid}/sca_annotations?annotation_type=VULNERABILITY`. Si esta llamada falla en un modo de escritura (sin `--force`), se omiten mutaciones en esa app (`ANNOTATIONS_FETCH_FAILED`) para nunca escribir a ciegas.
-   - Consulta el SBOM CycloneDX vía `GET /srcclr/sbom/v1/targets/{appGuid}/cyclonedx?type=application&vulnerability=false` (salvo `--no-sbom`) para detectar CPEs de productos Red Hat en todo el inventario.
-   - Consulta hallazgos SCA Upload & Scan vía `GET /appsec/v2/applications/{appGuid}/findings?scan_type=SCA` (y sandboxes si se pasa `--include-sandbox`).
-3. **Parsing de artefactos:** Extrae `groupId`, `artifactId`, versión real de compilación y versión upstream de JARs Red Hat (`*.redhat-*`, `*.rhelN-redhat-*`, `*.jbossorg-*`, `*.fuse-*`, `*.eap-*`) y JARs upstream empaquetados dentro de apps Red Hat (salvo `--redhat-jars-only`).
-4. **Verificación de evidencia (con caché en disco *single-flight*):**
-   - Reglas curadas `--rules` (`RULE_OVERRIDE`)
-   - Red Hat CSAF VEX (`fixed` en la misma línea upstream + RHSA → `RH_BACKPORT_FIXED` / `RH_MISCATALOGED_VERSION_FIXED`; `known_not_affected` + justificación → `RH_VEX_NOT_AFFECTED`)
-   - Respaldo con Red Hat Security Data API cuando no existe CSAF VEX (`RH_HYDRA_NOT_AFFECTED`)
-   - Conciliación bidireccional de versión upstream vía GitHub Advisories + OSV.dev (`RH_MISCATALOGED_VERSION_FIXED`), enriqueciendo además los matches `fixed` del VEX con la confirmación de OSV cuando está disponible
-5. **Fase de mutación (solo modos de escritura):** Deduplica por `(app_guid, component_id, cve_name)`, respeta `--max-mutations`, envía `POST /srcclr/v3/applications/{appGuid}/sca_annotations` y registra comentarios standalone en `commented_ledger.json`.
-6. **Escritura atómica de reportes:** Genera el CSV principal, el plan JSON (sin sobrescribir nunca el archivo de `--from-plan`) y el CSV de reconciliación.
+1. **Inicio:** resuelve las credenciales, elige la región según el prefijo del API ID (igual que `veracode-api-signing`) y valida las credenciales con `GET /api/authn/v2/principal`.
+2. **Por aplicación:**
+   - `GET /srcclr/v3/applications/{guid}/sca_annotations`: propuestas, aprobaciones y rechazos existentes. Si falla, la app no recibe escrituras (`ANNOTATIONS_FETCH_FAILED`), con o sin `--force`.
+   - `GET /srcclr/sbom/v1/targets/{guid}/cyclonedx?type=application`: streams de producto Red Hat (salvo con `--no-sbom`).
+   - `GET /appsec/v2/applications/{guid}/findings?scan_type=SCA&sca_scan_mode=UPLOAD` (y sandboxes con `--include-sandbox`).
+3. **Análisis de JARs:** separa el sufijo Red Hat desde el final de la versión (`.redhat-N`, `-redhat-N`, `.SP1-redhat-N`, `.fuse-…-redhat-N`, `.jbossorg-N`, `.eap-…`). El groupId sale de la ruta del componente, de `maven_group_overrides`, del documento VEX o de OSV.
+4. **Evidencia:** ver [Clasificaciones](#clasificaciones). Los documentos VEX se guardan en caché y se revalidan en cada ejecución con ETag/Last-Modified. Los errores nunca se guardan en caché.
+5. **Escrituras:** `POST /srcclr/v3/applications/{guid}/sca_annotations`, deduplicado por `(app, componente, CVE)`. Un POST no se reintenta tras un 5xx o un timeout (el reintento podría duplicar la escritura); solo se reintenta ante 429 y errores de conexión.
+6. **Salidas:** el CSV, el plan y el CSV de reconciliación se escriben de forma atómica, también tras fallos y Ctrl-C.
 
 -----
 
-## Credenciales y roles
+## Clasificaciones
 
-Las credenciales se leen primero desde variables de entorno y luego desde `~/.veracode/credentials` (`[default]` o `--profile`):
+| Clasificación | ¿Se mitiga? | Significado |
+|---|---|---|
+| `RH_BACKPORT_FIXED` | Sí | El VEX de Red Hat lista este build exacto como `fixed` (confianza HIGH). También cuenta un build posterior de la misma versión upstream y familia de build si ningún producto Red Hat lista la librería como afectada, o si el fix está en la versión menor del producto de la app (confianza MEDIUM). |
+| `RH_MISCATALOGED_VERSION_FIXED` | Sí | Solo builds de Red Hat. La versión de Veracode está afectada según OSV, la versión upstream real del JAR no, y Red Hat no tuvo que publicar un build más nuevo de esa versión upstream. |
+| `RULE_OVERRIDE` | Sí | Una entrada habilitada en `--rules`. |
+| `RH_PRODUCT_NOT_AFFECTED` | No | Red Hat indica que la versión menor del producto de la app no está afectada (`vulnerable_code_not_present`). Es una declaración sobre el producto de Red Hat, no sobre tu uso del JAR: revísala. |
+| `RH_FIXED_OTHER_BUILD` | No | Existe un build posterior de la misma versión upstream, pero otro producto todavía lista la librería como afectada. |
+| `RH_OLDER_BUILD` | No | Red Hat corrigió esta versión upstream en un build posterior; `RH Fixed Version` es el objetivo de actualización. |
+| `CONFLICT_AFFECTED_IN_VEX` | No | Red Hat lista la librería como `known_affected` / `under_investigation` para el producto de la app. |
+| `EVIDENCE_UNAVAILABLE` | No | Falló Red Hat u OSV (5xx, timeout, 403/429, JSON inválido o `--offline` sin caché). Siempre se reporta; la ejecución termina con `1`. |
+| `EVALUATION_ERROR` | No | Error inesperado en este hallazgo. Siempre se reporta; la ejecución termina con `1`. |
+| `NOT_MATCHED` | No | Sin evidencia utilizable. Los JARs que no son de Red Hat siempre terminan aquí salvo que aplique una regla: la versión de Veracode, basada en hash, prevalece sobre un nombre de archivo. |
+
+**Fuentes de evidencia:** el feed VEX GA de Red Hat `security.access.redhat.com/data/csaf/v2/vex-feed/{año}/cve-….json`. Si el feed no da coincidencia, se leen los documentos obsoletos de `/vex/`, solo sus entradas `fixed`; sus manifiestos de producto nunca se usan. `--no-legacy-vex` lo desactiva. En OSV, los alias GHSA del registro del CVE dan el paquete Maven y `POST /v1/query` compara las versiones.
+
+**Reglas de coincidencia:** el artifactId debe ser igual, el groupId debe ser igual cuando ambos se conocen, el `type` del purl debe ser `jar` (o no estar) y los classifiers deben coincidir. Los productos se comparan por nombre exacto y versión menor: `quarkus:3.20` no es `quarkus:3.15`, y `apache_camel` no es `apache_camel_quarkus`.
+
+-----
+
+## Reglas de escritura
+
+| Situación | `dry-run` / `comment` / `propose` | `approve` / `propose-and-approve` | ¿Lo anula `--force`? |
+|---|---|---|---|
+| Hallazgo ya aceptado | `ALREADY_ACCEPTED` | `ALREADY_ACCEPTED` | Solo en `dry-run` / `comment` / `propose` |
+| Ya propuesto | `ALREADY_PROPOSED` (`propose`, `dry-run`) | Se aprueba solo si la propuesta es de esta herramienta | Solo en `propose` / `dry-run` |
+| Aún no propuesto | - | `NOT_PROPOSED` (`approve`); `propose-and-approve` propone primero | - |
+| Ya comentado (ledger) | `ALREADY_COMMENTED` (`comment`) | - | Sí |
+| Rechazado por un aprobador | `REJECTED_BY_APPROVER` | `REJECTED_BY_APPROVER` | **No** |
+| Propuesta de otra persona / otra razón | - | `PROPOSED_BY_OTHER` / `PROPOSED_REASON_MISMATCH` | **No** |
+| Falló la lectura de anotaciones | `ANNOTATIONS_FETCH_FAILED` | `ANNOTATIONS_FETCH_FAILED` | **No** |
+| Hallazgo solo en un sandbox | `SANDBOX_ONLY` | `SANDBOX_ONLY` | **No** |
+
+`--from-plan` ejecuta solo los ítems con una acción planificada, sin `skip_reason` y con `"skip": false`. `skip` debe ser un booleano JSON; si no, la ejecución termina con `2` antes de cualquier petición. El plan guarda su `--mitigation-action` y sus filtros; usar otra acción termina con `2`. Cada ítem se vuelve a comprobar en vivo (`FINDING_GONE`, `EVIDENCE_CHANGED`) y el comentario se regenera con la evidencia actual, así que los cambios al texto del comentario en el plan se ignoran.
+
+`--max-mutations` cuenta POSTs (`propose-and-approve` usa 2 por hallazgo, así que necesita al menos 2). La fase de escritura se detiene tras 5 POSTs fallidos seguidos; las filas restantes quedan `NOT_ATTEMPTED`. Un POST que falla después de enviarse queda `FAILED_UNKNOWN`: puede haberse aplicado, así que revisa Veracode antes de volver a ejecutar. Un POST correcto muestra el resultado de Veracode en `Execution Detail`, ej. `FP:state_changed=True,status=PROPOSED`.
+
+El historial de anotaciones se lee de más reciente a más antiguo. Una propuesta cuenta como propia solo si es la más reciente y lleva el marcador `[RH-VEX-AUTO]`; si las marcas de tiempo no permiten saber el orden, todas las propuestas candidatas deben llevar el marcador. Los hallazgos sin CVE (`SRCCLR-SID-*`) nunca se anotan.
+
+-----
+
+## Credenciales
+
+Primero variables de entorno, luego `~/.veracode/credentials` (`[default]` o `--profile`):
 
 ```ini
-# Linux/macOS: ~/.veracode/credentials   Windows: C:\Users\<usuario>\.veracode\credentials
 [default]
 veracode_api_key_id = YOUR_API_KEY_ID
 veracode_api_key_secret = YOUR_API_KEY_SECRET
 ```
 
-|Variable|Uso|
+| Variable | Uso |
 |---|---|
-|`VERACODE_API_KEY_ID` / `VERACODE_API_KEY_SECRET`|Autenticación HMAC de Veracode (también acepta `VERACODE_API_ID` / `VERACODE_API_KEY`)|
-|`VERACODE_API_BASE`|Sobreescritura opcional de la URL base REST de Veracode (auto-detectada por defecto)|
-|`GITHUB_TOKEN`|Token opcional para ampliar el límite de GitHub Advisories API (5,000 req/h vs. 60 req/h)|
-
-|Modo|APIs de Veracode invocadas|Rol mínimo (Cuenta API / Usuario UI)|
-|---|---|---|
-|`dry-run`|Findings v2, SBOM v1 *(opcional)*, `GET sca_annotations`|`Results API` / `Reviewer` o `Security Lead`|
-|`comment`|`POST sca_annotations` (`action=COMMENT`)|`Results API` / `Reviewer` o `Security Lead`|
-|`propose`|`POST sca_annotations` (`action=FP\|BYENV\|BYDESIGN\|ACCEPTRISK`)|`Results API` / `Reviewer` o `Security Lead`|
-|`approve` / `propose-and-approve`|`POST sca_annotations` (`action=APPROVE`)|`Mitigation API` / `Mitigation Approver`|
+| `VERACODE_API_KEY_ID` / `VERACODE_API_KEY_SECRET` | Credenciales HMAC (también se aceptan `VERACODE_API_ID` / `VERACODE_API_KEY`). |
+| `VERACODE_API_BASE` | Reemplaza la URL base de la API (por defecto: según el prefijo del API ID; un prefijo desconocido termina con `2`). |
 
 -----
 
 ## Referencia de línea de comandos
 
-### Modos y mutaciones
+### Modos y escrituras
 
-|Flag|Default|Descripción|
+| Flag | Por defecto | Efecto |
 |---|---|---|
-|`--mode MODE`|`dry-run`|`dry-run`, `comment`, `propose`, `approve` o `propose-and-approve`.|
-|`--from-plan FILE`|-|Ejecuta `--mode` estrictamente sobre un `*_plan.json` revisado. Nunca sobrescribe el archivo de entrada.|
-|`--mitigation-action ACTION`|`FP`|Motivo de mitigación para `propose` / `propose-and-approve`: `FP`, `BYENV`, `BYDESIGN`, `ACCEPTRISK`.|
-|`--max-mutations N`|-|Límite máximo de escrituras en Veracode por ejecución.|
-|`--force`|False|Ignora controles de idempotencia (`ALREADY_COMMENTED`, `ALREADY_PROPOSED`, `ALREADY_ACCEPTED`).|
-|`--comment-prefix TEXT`|`""`|Prefijo opcional insertado en los comentarios de Veracode (después de `[RH-VEX-AUTO]`).|
+| `--mode MODE` | `dry-run` | `dry-run`, `comment`, `propose`, `approve`, `propose-and-approve`. |
+| `--from-plan FILE` | - | Ejecuta `--mode` sobre un `*_plan.json` revisado (ver [Reglas de escritura](#reglas-de-escritura)). |
+| `--mitigation-action ACTION` | `FP` | `FP`, `BYENV`, `BYDESIGN`, `ACCEPTRISK`. |
+| `--max-mutations N` | - | Límite de peticiones POST por ejecución. |
+| `--force` | off | Rehace las omisiones `ALREADY_*` en `dry-run` / `comment` / `propose`. No anula las reglas marcadas **No** arriba. |
+| `--comment-prefix TEXT` | `""` | Texto después del marcador `[RH-VEX-AUTO]` (ej. un ID de ticket). |
 
-### Alcance y filtros
+### Alcance
 
-|Flag|Default|Descripción|
+| Flag | Por defecto | Efecto |
 |---|---|---|
-|`--app-name NAMES`|-|Nombres exactos de apps separados por coma (insensible a mayúsculas; excluyente con `--app-guid` y `--apps-file`).|
-|`--app-guid GUID`|-|GUID de una aplicación específica (excluyente con `--app-name` y `--apps-file`).|
-|`--apps-file FILE`|-|Archivo con un GUID o nombre exacto de aplicación por línea (ignora líneas vacías y comentarios `#`; funciona en modo live y con `--from-plan`).|
-|`--max-apps N`|-|Limita el número total de aplicaciones procesadas.|
-|`--include-sandbox`|False|Incluye hallazgos SCA de sandboxes (mutaciones deduplicadas por app).|
-|`--include-closed`|False|Incluye hallazgos `CLOSED` en la evaluación.|
-|`--violates-policy`|False|Evalúa solo hallazgos que incumplen política (filtro cliente).|
-|`--severity-gte {0..5}`|-|Severidad mínima (`0`=Info .. `5`=Very High).|
-|`--cve CVES`|-|CVEs separados por coma para acotar la evaluación.|
-|`--redhat-jars-only`|False|Evalúa solo JARs con sufijo Red Hat (omite JARs upstream empaquetados).|
-|`--no-sbom`|False|Desactiva lectura de SBOM CycloneDX para auto-detección de productos Red Hat.|
-|`--require-quarkus-app`|False|Solo planifica/aplica acciones en apps con al menos un artefacto Quarkus.|
-|`--include-non-matched`|False|Incluye en el CSV los hallazgos evaluados sin match.|
+| `--app-name NAMES` | - | Nombres exactos separados por comas, sin distinguir mayúsculas. |
+| `--app-guid GUID` | - | Un GUID de aplicación. |
+| `--apps-file FILE` | - | Un nombre o GUID por línea. Las apps no encontradas se listan y la ejecución termina con `1`. |
+| `--max-apps N` | - | Limita el número de aplicaciones. |
+| `--include-sandbox` | off | También lee hallazgos de sandboxes (nunca se escriben). |
+| `--include-closed` | off | Incluye hallazgos `CLOSED`. |
+| `--violates-policy` | off | Solo hallazgos que incumplen la política. |
+| `--severity-gte {0..5}` | - | Severidad mínima (`0` Info … `5` Very High). |
+| `--cve CVES` | - | IDs de CVE separados por comas. |
+| `--redhat-jars-only` | off | Omite los JARs que no son de Red Hat (de todos modos son `NOT_MATCHED` salvo que aplique una regla). |
+| `--no-sbom` | off | No lee el SBOM para detectar productos. |
+| `--require-quarkus-app` | off | Solo actúa en apps que contienen un JAR de Quarkus. |
+| `--include-non-matched` | off | Añade al CSV las filas no mitigadas (`EVIDENCE_UNAVAILABLE` / `EVALUATION_ERROR` siempre se incluyen). |
+
+`--app-name`, `--app-guid` y `--apps-file` son mutuamente excluyentes; los valores vacíos terminan con `2`. Usa `--apps-file` para nombres que contienen comas.
 
 ### Evidencia, salida y conexión
 
-|Flag|Default|Descripción|
+| Flag | Por defecto | Efecto |
 |---|---|---|
-|`--rules FILE`|-|Archivo JSON opcional de reglas/overrides (ver [rules.example.json](rules.example.json)).|
-|`--cpe-prefix CPE`|-|Repetible. Fija prefijos CPE de Red Hat en CSAF VEX / Hydra en lugar de auto-detección por app.|
-|`--cache-dir DIR`|`.cache/veracode_redhat_sca`|Directorio de caché para VEX, Hydra, GitHub Advisories, OSV y `commented_ledger.json`.|
-|`--cache-ttl SECONDS`|`86400`|TTL de caché en segundos (`0` = sin expiración).|
-|`--offline`|False|Desactiva consultas de red a Red Hat, GitHub y OSV (solo caché + `--rules`).|
-|`--output FILE`|`veracode_redhat_sca_report.csv`|Ruta del CSV principal.|
-|`--plan-json FILE`|`<output_stem>_plan.json`|Ruta personalizada del plan JSON.|
-|`--excel-bom`|False|Escribe UTF-8 BOM en CSVs para Excel.|
-|`--raw-cells`|False|Escribe celdas CSV literales (desactiva neutralización de fórmulas).|
-|`--profile NAME`|`default`|Sección dentro de `~/.veracode/credentials`.|
-|`--api-base URL`|Auto|Sobreescribe la URL base de Veracode REST API.|
-|`--rate-limit RPS`|`3.5`|Máximo req/s hacia Veracode API (token bucket compartido entre hilos).|
-|`--max-workers N`|`6`|Hilos concurrentes entre aplicaciones.|
-|`--page-size N`|`500`|Tamaño de página de Veracode (`1`–`500`).|
-|`--ca-cert FILE`|-|Bundle CA personalizado (`.pem`) para inspección SSL corporativa (ej. Zscaler).|
+| `--rules FILE` | - | Reglas curadas y `maven_group_overrides` ([rules.example.json](rules.example.json)). JSON, claves, regex o CPEs inválidos terminan con `2`. |
+| `--cpe-prefix CPE` | auto | Fija streams de producto, ej. `cpe:/a:redhat:quarkus:3.20` (repetible). Un CPE solo con la versión mayor, como `quarkus:3`, solo bloquea o reporta conflictos. |
+| `--no-legacy-vex` | off | Lee solo los documentos de `/vex-feed/`. |
+| `--cache-dir DIR` | por usuario | Caché de VEX/OSV y `commented_ledger.json`. Por defecto `%LOCALAPPDATA%\veracode-rh-maven-sca` (Windows), `$XDG_CACHE_HOME` o `~/.cache/veracode-rh-maven-sca`. |
+| `--cache-ttl SECONDS` | `86400` | TTL de la caché de OSV (`0` = no expira). Los documentos VEX se revalidan en cada ejecución. |
+| `--offline` | off | Solo caché y `--rules`; lo que no esté en caché queda `EVIDENCE_UNAVAILABLE`. |
+| `--output FILE` | `veracode_redhat_sca_report.csv` | Reporte CSV. |
+| `--plan-json FILE` | `<output>_plan.json` | Ruta del plan (con `--from-plan`: `<output>_<mode>_executed_plan.json`). |
+| `--excel-bom` | off | BOM UTF-8 para Excel. |
+| `--raw-cells` | off | No neutraliza fórmulas de hoja de cálculo. |
+| `--profile NAME` | `default` | Sección en `~/.veracode/credentials`. |
+| `--api-base URL` | auto | URL base de la API de Veracode. |
+| `--rate-limit RPS` | `3.5` | Peticiones por segundo a Veracode, compartidas entre workers (finito, > 0). |
+| `--max-workers N` | `6` | Aplicaciones procesadas en paralelo (≥ 1). |
+| `--page-size N` | `500` | Tamaño de página de Veracode (1–500). |
+| `--ca-cert FILE` | - | Bundle de CA para proxies con inspección TLS (ej. Zscaler). |
+
+Las rutas de salida, plan, reconciliación y `--from-plan` deben ser todas distintas (si no, termina con `2`).
 
 -----
 
-## Clasificaciones y guardias de seguridad
+## Salidas y códigos de salida
 
-|Clasificación|¿Match?|Significado|
-|---|---|---|
-|`RH_VEX_NOT_AFFECTED`|Sí|Red Hat CSAF VEX marca el artefacto exacto o el componente del producto detectado como `known_not_affected` (registra justificación como `vulnerable_code_not_present`).|
-|`RH_BACKPORT_FIXED`|Sí|Red Hat CSAF VEX marca la compilación Red Hat como `fixed` en la misma línea upstream (`real_version >= fixed_version`), registrando la URL del RHSA.|
-|`RH_HYDRA_NOT_AFFECTED`|Sí|Red Hat Security Data API (`package_state`) declara el componente como `Not affected` cuando no existe archivo CSAF VEX.|
-|`RH_MISCATALOGED_VERSION_FIXED`|Sí|La versión upstream del JAR difiere de la versión emparejada; confirmado corregido por Red Hat CSAF VEX (RHSA) y/o OSV.dev (versión emparejada afectada, versión upstream real no afectada).|
-|`RULE_OVERRIDE`|Sí|Coincidió con una regla habilitada en `--rules`.|
-|`CONFLICT_AFFECTED_IN_VEX`|No|Red Hat CSAF VEX o Security Data API marca el componente/stream como afectado (`known_affected` / `Affected` / `Fix deferred` / `Will not fix`). Nunca se auto-mitiga.|
-|`NOT_MATCHED`|No|No se encontró evidencia oficial en VEX, Hydra, OSV ni reglas.|
+| Archivo | Contenido |
+|---|---|
+| `<output>.csv` | Una fila por hallazgo: versiones, clasificación, confianza, evidencia VEX/RHSA/OSV, estado de la anotación existente, acción planificada, motivo de omisión, estado de ejecución y comentario. |
+| `<output>_plan.json` | Plan para `--from-plan`, con el `status` de la ejecución, la acción de mitigación y los filtros. |
+| `<output>_reconciliation.csv` | Por app/contexto: hallazgos esperados vs. obtenidos, productos detectados y estado `OK`, `NO_SCAN`, `MISMATCH`, `DEGRADED` (evidencia no disponible), `FAILED` o `NOT_PROCESSED`. |
+| `<cache_dir>/commented_ledger.json` | Hallazgos ya comentados por `--mode comment`. Un ledger corrupto termina con `2` en modo comment. |
 
-**Guardias integradas:**
-- **Sin extrapolación entre ramas en `fixed`:** Un `fixed` en `3.8.4.redhat-00002` nunca mitiga `3.9.1.redhat-00001`.
-- **Match exacto obligatorio en JARs upstream empaquetados:** Los JARs sin sufijo Red Hat nunca hacen match con entradas VEX sin versión.
-- **Sin escrituras a ciegas:** Si falla `GET sca_annotations`, se bloquean las mutaciones de esa app (`ANNOTATIONS_FETCH_FAILED`).
+Las celdas CSV que empiezan con `=`, `+`, `-`, `@`, tabulador, CR o LF reciben un `'` inicial salvo con `--raw-cells`. Si un archivo de salida está bloqueado (por ejemplo, abierto en Excel), la herramienta lo indica y escribe una copia con marca de tiempo a su lado.
+
+| Código | Significado |
+|---|---|
+| `0` | Todo se leyó, evaluó y escribió. |
+| `1` | Algo requiere atención: error de autenticación, app o contexto fallido, filas `EVIDENCE_UNAVAILABLE` / `EVALUATION_ERROR`, escritura fallida o de resultado desconocido, o una app solicitada que no existe. Los archivos se escriben igual; revisa el CSV de reconciliación y `Execution Detail`. |
+| `2` | Argumentos, `--rules`, `--from-plan`, ledger o rutas de salida inválidos. No se escribió nada en Veracode. |
+| `130` | Interrumpido (Ctrl+C). Se escriben salidas parciales. |
 
 -----
 
-## Archivos de salida y códigos de salida
+## Limitaciones
 
-Las celdas CSV que comienzan con `=`, `+`, `-`, `@`, tab, CR o LF se prefijan con `'` salvo que se pase `--raw-cells`. Todos los archivos se escriben de forma atómica.
-
-|Archivo|Contenido|
-|---|---|
-|`<output>.csv`|Evaluación por hallazgo, comparación de versiones, URLs de evidencia VEX/RHSA/OSV, acción planeada, estado de ejecución y texto del comentario.|
-|`<output>_plan.json`|Plan JSON estructurado compatible con `--from-plan` (nunca sobrescribe el plan de entrada al usar `--from-plan`).|
-|`<output>_reconciliation.csv`|Conteos esperados vs. recuperados, productos Red Hat detectados y estado (`OK`, `NO_SCAN`, `MISMATCH`, `FAILED`) por app/contexto.|
-|`<cache_dir>/commented_ledger.json`|Registro local de idempotencia de tuplas `(app_guid, component_id, cve_name)` ya comentadas en `--mode comment`.|
-
-|Código|Significado|
-|---|---|
-|`0`|Completo: todas las consultas y mutaciones finalizaron correctamente.|
-|`1`|Incompleto: error de autenticación/permisos, fallo al consultar un contexto o mutación fallida (revisar `*_reconciliation.csv` y `Execution Detail`).|
-|`2`|Argumentos inválidos, `--rules` / `--from-plan` ilegible o ruta de salida inválida.|
-|`130`|Interrumpido (`Ctrl+C`); las apps en cola se cancelan limpiamente.|
+- Solo los builds de Red Hat se evalúan con evidencia de Red Hat y OSV. Los JARs upstream empaquetados necesitan una regla en `--rules`.
+- Se asume que un build posterior de Red Hat de la misma versión upstream conserva los backports anteriores (confianza MEDIUM). El VEX de Red Hat solo lista los builds que publicó.
+- La detección de producto depende de los JARs de Red Hat o del SBOM. Un producto cuyos JARs Veracode no reporta se trata como "sin producto", lo que bloquea las decisiones a nivel de stream.
+- Los comentarios sueltos se registran en un ledger local. Comparte `--cache-dir` entre máquinas o usa `propose`, que Veracode registra por sí mismo.
 
 -----
 
 ## Solución de problemas
 
-|Síntoma|Solución|
+| Síntoma | Solución |
 |---|---|
-|`Veracode credentials not found`|Exporta `VERACODE_API_KEY_ID` / `VERACODE_API_KEY_SECRET` o configura `~/.veracode/credentials`.|
-|`HTTP 401` / `HTTP 403` en `POST .../sca_annotations`|Verifica los roles de la cuenta: `Results API` para `comment`/`propose`; `Mitigation API` (o usuario UI `Mitigation Approver`) para `approve`.|
-|0 matches en una app Quarkus cuyos únicos CVEs están en Netty|Verifica acceso al API de SBOM (no pases `--no-sbom`), o fija el stream manualmente con `--cpe-prefix cpe:/a:redhat:quarkus:3`.|
-|Falta `groupId` / consultas lentas en librerías desconocidas|Exporta `GITHUB_TOKEN` para subir la cuota de GitHub Advisories a 5,000 req/h, o agrega `maven_group_overrides` en `--rules`.|
-|Error SSL detrás de proxy corporativo / Zscaler|Pasa `--ca-cert /ruta/al/bundle-corporativo.pem`.|
-|`--mode comment` vuelve a comentar desde otra máquina|Comparte o persiste `--cache-dir` (`commented_ledger.json`), o avanza a `--mode propose` donde Veracode guarda el estado nativamente.|
+| `Veracode credentials not found` | Define `VERACODE_API_KEY_ID` / `VERACODE_API_KEY_SECRET` o `~/.veracode/credentials`. |
+| `401` / `403` al iniciar o en `POST …/sca_annotations` | Revisa los roles en [Antes de ejecutar](#antes-de-ejecutar). |
+| Muchas filas `EVIDENCE_UNAVAILABLE` | Red Hat u OSV no responden: revisa el proxy / `--ca-cert` y vuelve a ejecutar (los errores no se guardan en caché). |
+| No se detecta producto en una app Quarkus | Permite el acceso al SBOM o pasa `--cpe-prefix cpe:/a:redhat:quarkus:3.20`. |
+| `PROPOSED_BY_OTHER` al aprobar | Otra persona propuso esa mitigación; apruébala en la UI de Veracode si estás de acuerdo. |
+| `FAILED_UNKNOWN` | El POST puede haberse aplicado; revisa el hallazgo en Veracode antes de volver a ejecutar. |
 
 -----
 
 ## Notas de seguridad
 
-- El modo por defecto es solo lectura (`--dry-run`); nunca modifica Veracode salvo que se indique explícitamente un `--mode` de escritura.
-- Las credenciales se leen de `~/.veracode/credentials` o variables de entorno y nunca se escriben en reportes, planes ni caché.
-- Todas las llamadas HTTP usan sesiones por hilo, rate limiting compartido, manejo de `Retry-After` y fallo inmediato en errores de autenticación (`401`/`403` nunca se reintentan).
-- Los CSV neutralizan fórmulas por defecto y se escriben mediante reemplazo atómico con archivo temporal.
-
------
-
-## Ejecución de pruebas
-
-```bash
-python -m unittest discover -s tests -v
-```
+- `--mode dry-run` es el modo por defecto y nunca escribe en Veracode.
+- Las credenciales nunca se escriben en reportes, planes ni archivos de caché.
+- Las respuestas `401`/`403` nunca se reintentan; se respeta `Retry-After`.
+- Las fórmulas de hoja de cálculo se neutralizan y los archivos se reemplazan de forma atómica.
