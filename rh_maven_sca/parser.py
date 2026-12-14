@@ -2,23 +2,24 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from dataclasses import dataclass, field
+from functools import cmp_to_key
+from typing import Any, Iterable, List, Optional, Union
 from urllib.parse import unquote
 
-RE_REDHAT_ARTIFACT = re.compile(
-    r"^(?P<prefix>.+?)-(?P<version>\d+(?:\.\d+)*(?:[.\-][A-Za-z0-9_]+)*?)"
-    r"[.\-](?P<rh>(?:rhel\d+[.\-])?(?:redhat|jbossorg|fuse|eap)-\d+)"
-    r"(?P<classifier>-[a-z][a-z0-9_-]*)?"
-    r"\.(?:jar|war|ear|zip|pom)$",
+RE_ARCHIVE_EXT = re.compile(r"\.(?:jar|war|ear|zip|pom)$", re.IGNORECASE)
+
+RE_REDHAT_TAIL = re.compile(
+    r"(?P<sep>[.-])(?P<qual>"
+    r"(?:(?:fuse|amq|eap|rhel\d+)(?:[.-](?:jdk\d+|sb\d+|\d+(?:_\d+)*))*[.-]|0\d{2,}[.-])?"
+    r"(?:redhat|jbossorg)[-.](?:\d+-rhsso-)?(?P<build>\d+))$",
     re.IGNORECASE,
 )
 
-RE_GENERIC_JAR = re.compile(
-    r"^(?P<prefix>.+?)-(?P<version>\d+(?:\.\d+)*(?:[.\-][A-Za-z0-9_]+)*?)"
-    r"\.(?:jar|war|ear|zip|pom)$",
-    re.IGNORECASE,
-)
+RE_VERSION_BOUNDARY = re.compile(r"-(?=\d)")
+RE_GROUP_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$")
+RE_PATH_GROUP_PART = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+RE_ALPHA_RUN = re.compile(r"[A-Za-z]+")
 
 RE_FASTJAR_GROUP_PREFIX = re.compile(
     r"^(?P<group>(?:io|org|com|net|jakarta|javax|dev|ch|software|co|at|ca|de|edu|gov|uk|fr|es|se|nl)"
@@ -26,14 +27,60 @@ RE_FASTJAR_GROUP_PREFIX = re.compile(
     re.IGNORECASE,
 )
 
-RE_REDHAT_QUALIFIER = re.compile(
-    r"[.\-](?:rhel\d+[.\-])?(?:redhat|jbossorg|fuse|eap)-(\d+)$",
-    re.IGNORECASE,
-)
-RE_VERSION_TOKEN = re.compile(r"\d+|[a-zA-Z]+")
 RE_PURL_MAVEN = re.compile(
     r"^pkg:maven/(?P<group>[^/@]+)/(?P<artifact>[^/@?]+)(?:@(?P<version>[^?]+))?",
     re.IGNORECASE,
+)
+
+KNOWN_CLASSIFIERS: tuple[str, ...] = (
+    "linux-x86_64-fedora",
+    "linux-x86_64",
+    "linux-aarch_64",
+    "linux-aarch64",
+    "linux-riscv64",
+    "linux-ppcle_64",
+    "linux-s390_64",
+    "osx-x86_64",
+    "osx-aarch_64",
+    "windows-x86_64",
+    "test-sources",
+    "sources",
+    "javadoc",
+    "tests",
+    "jakarta",
+    "shaded",
+    "runner",
+    "classes",
+    "nodeps",
+)
+
+KNOWN_VERSION_WORDS = frozenset(
+    {
+        "alpha",
+        "a",
+        "beta",
+        "b",
+        "milestone",
+        "m",
+        "rc",
+        "cr",
+        "snapshot",
+        "final",
+        "ga",
+        "release",
+        "sp",
+        "jre",
+        "jdk",
+        "android",
+        "incubating",
+        "v",
+        "redhat",
+        "jbossorg",
+        "fuse",
+        "amq",
+        "eap",
+        "patch",
+    }
 )
 
 DEFAULT_MAVEN_GROUPS: dict[str, str] = {
@@ -88,6 +135,7 @@ DEFAULT_MAVEN_GROUPS: dict[str, str] = {
     "commons-compress": "org.apache.commons",
     "commons-io": "commons-io",
     "commons-lang3": "org.apache.commons",
+    "commons-text": "org.apache.commons",
     "httpclient": "org.apache.httpcomponents",
     "httpclient5": "org.apache.httpcomponents.client5",
     "httpcore": "org.apache.httpcomponents",
@@ -108,25 +156,14 @@ DEFAULT_MAVEN_GROUPS: dict[str, str] = {
     "kafka-clients": "org.apache.kafka",
 }
 
-QUALIFIER_RANK: dict[str, int] = {
-    "alpha": -5,
-    "a": -5,
-    "beta": -4,
-    "b": -4,
-    "milestone": -3,
-    "m": -3,
-    "rc": -2,
-    "cr": -2,
-    "snapshot": -1,
-    "final": 0,
-    "ga": 0,
-    "release": 0,
-    "sp": 1,
-    "redhat": 2,
-    "jbossorg": 2,
-    "fuse": 2,
-    "eap": 2,
-}
+
+@dataclass(frozen=True)
+class RedHatVersion:
+    upstream: str
+    separator: str
+    qualifier: str
+    family: str
+    build: int
 
 
 @dataclass(frozen=True)
@@ -140,9 +177,66 @@ class ParsedArtifact:
     redhat_build: str = ""
     redhat_build_number: int = 0
     group_id_verified: bool = False
+    classifier: str = ""
+    redhat_family: str = ""
+    name_prefix: str = ""
 
 
 ParsedRedHatArtifact = ParsedArtifact
+
+
+def split_redhat_version(version: str) -> Optional[RedHatVersion]:
+    text = (version or "").strip()
+    match = RE_REDHAT_TAIL.search(text)
+    if not match or match.start() == 0:
+        return None
+    upstream = text[: match.start()]
+    if not upstream[0].isdigit():
+        return None
+    qualifier = match.group("qual")
+    build_digits = match.group("build")
+    family = qualifier[: len(qualifier) - len(build_digits)].rstrip(".-").lower()
+    return RedHatVersion(
+        upstream=upstream,
+        separator=match.group("sep"),
+        qualifier=qualifier,
+        family=family,
+        build=int(build_digits),
+    )
+
+
+def is_redhat_version(version: str) -> bool:
+    return split_redhat_version(version) is not None
+
+
+def _plausible_version(version: str) -> bool:
+    for word in RE_ALPHA_RUN.findall(version):
+        if word.lower() not in KNOWN_VERSION_WORDS:
+            return False
+    return True
+
+
+def split_artifact_version(text: str) -> Optional[tuple[str, str]]:
+    candidates = [
+        (text[: m.start()], text[m.end():])
+        for m in RE_VERSION_BOUNDARY.finditer(text)
+        if m.start() > 0
+    ]
+    if not candidates:
+        return None
+    for artifact, version in candidates:
+        if _plausible_version(version):
+            return artifact, version
+    return candidates[0]
+
+
+def _strip_classifier(stem: str) -> tuple[str, str]:
+    lower = stem.lower()
+    for classifier in KNOWN_CLASSIFIERS:
+        suffix = "-" + classifier
+        if lower.endswith(suffix) and len(stem) > len(suffix):
+            return stem[: len(stem) - len(suffix)], stem[len(stem) - len(classifier):]
+    return stem, ""
 
 
 def split_fastjar_prefix(prefix: str) -> tuple[Optional[str], str]:
@@ -152,23 +246,64 @@ def split_fastjar_prefix(prefix: str) -> tuple[Optional[str], str]:
     return None, prefix
 
 
+def _split_filename(filename: str) -> Optional[tuple[str, str, str, Optional[RedHatVersion]]]:
+    ext = RE_ARCHIVE_EXT.search(filename)
+    if not ext:
+        return None
+    stem, classifier = _strip_classifier(filename[: ext.start()])
+    tail = RE_REDHAT_TAIL.search(stem)
+    if tail:
+        head = split_artifact_version(stem[: tail.start()])
+        if head is None:
+            return None
+        artifact, upstream = head
+        rh = split_redhat_version(upstream + stem[tail.start():])
+        if rh is None:
+            return None
+        return artifact, upstream + stem[tail.start():], classifier, rh
+    if re.search(r"(?:redhat|jbossorg)[-.]\d", stem, re.IGNORECASE):
+        return None
+    head = split_artifact_version(stem)
+    if head is None:
+        return None
+    artifact, version = head
+    return artifact, version, classifier, None
+
+
 def infer_group_from_paths(artifact_id: str, component_paths: Iterable[str]) -> Optional[str]:
     artifact_lower = artifact_id.lower()
     for raw_path in component_paths:
-        normalized = raw_path.replace("\\", "/")
-        basename = os.path.basename(normalized)
-        match = RE_REDHAT_ARTIFACT.match(basename) or RE_GENERIC_JAR.match(basename)
-        if match:
-            group, parsed_artifact = split_fastjar_prefix(match.group("prefix"))
+        normalized = str(raw_path).replace("\\", "/")
+        basename = os.path.basename(normalized.split("#zip:")[-1] if "#zip:" in normalized else normalized)
+        parts_of_name = _split_filename(basename)
+        if parts_of_name is not None:
+            group, parsed_artifact = split_fastjar_prefix(parts_of_name[0])
             if group and parsed_artifact.lower() == artifact_lower:
                 return group
-        parts = [p for p in normalized.split("/") if p]
+        parts = [p for p in re.split(r"[/:#]", normalized) if p]
         for idx, part in enumerate(parts):
-            if part.lower() == artifact_lower and idx >= 1:
-                candidate = parts[idx - 1]
-                if "." in candidate and not candidate.endswith((".jar", ".war", ".ear")):
-                    return candidate
+            if part.lower() != artifact_lower or idx < 1 or idx + 1 >= len(parts):
+                continue
+            if not parts[idx + 1][:1].isdigit():
+                continue
+            candidate = parts[idx - 1]
+            if RE_GROUP_SEGMENT.match(candidate):
+                return candidate
+            layout_group = _group_from_repository_layout(parts, idx)
+            if layout_group:
+                return layout_group
     return None
+
+
+def _group_from_repository_layout(parts: list[str], artifact_idx: int) -> Optional[str]:
+    lowered = [p.lower() for p in parts[:artifact_idx]]
+    if "repository" not in lowered:
+        return None
+    start = len(lowered) - lowered[::-1].index("repository")
+    segments = parts[start:artifact_idx]
+    if not segments or not all(RE_PATH_GROUP_PART.match(s) for s in segments):
+        return None
+    return ".".join(segments)
 
 
 def infer_group_from_artifact_name(
@@ -205,55 +340,46 @@ def parse_maven_artifact(
     filename = os.path.basename((component_filename or "").replace("\\", "/")).strip()
     if not filename:
         return None
-
-    rh_match = RE_REDHAT_ARTIFACT.match(filename)
-    if rh_match:
-        prefix = rh_match.group("prefix")
-        upstream_version = rh_match.group("version")
-        rh_suffix = rh_match.group("rh")
-        group_id, artifact_id = split_fastjar_prefix(prefix)
-        group_verified = bool(group_id)
-        if not group_id:
-            group_id = infer_group_from_paths(artifact_id, component_paths)
-            group_verified = bool(group_id)
-        if not group_id:
-            group_id, group_verified = infer_group_from_artifact_name(artifact_id, group_overrides)
-        separator = "-" if filename[rh_match.start("rh") - 1] == "-" else "."
-        real_version = f"{upstream_version}{separator}{rh_suffix}"
-        rh_num_match = re.search(r"(\d+)$", rh_suffix)
-        rh_num = int(rh_num_match.group(1)) if rh_num_match else 0
-        return ParsedArtifact(
-            raw_filename=filename,
-            artifact_id=artifact_id,
-            group_id=group_id,
-            real_version=real_version,
-            upstream_version=upstream_version,
-            is_redhat_build=True,
-            redhat_build=rh_suffix,
-            redhat_build_number=rh_num,
-            group_id_verified=group_verified,
-        )
-
-    gen_match = RE_GENERIC_JAR.match(filename)
-    if not gen_match:
+    split = _split_filename(filename)
+    if split is None:
         return None
-    prefix = gen_match.group("prefix")
-    upstream_version = gen_match.group("version")
+    prefix, version, classifier, rh = split
     group_id, artifact_id = split_fastjar_prefix(prefix)
     group_verified = bool(group_id)
+    if group_id:
+        dotted_group = infer_group_from_paths(prefix, component_paths)
+        if dotted_group:
+            group_id, artifact_id = dotted_group, prefix
     if not group_id:
         group_id = infer_group_from_paths(artifact_id, component_paths)
         group_verified = bool(group_id)
     if not group_id:
         group_id, group_verified = infer_group_from_artifact_name(artifact_id, group_overrides)
+    if rh is None:
+        return ParsedArtifact(
+            raw_filename=filename,
+            artifact_id=artifact_id,
+            group_id=group_id,
+            real_version=version,
+            upstream_version=version,
+            is_redhat_build=False,
+            group_id_verified=group_verified,
+            classifier=classifier,
+            name_prefix=prefix,
+        )
     return ParsedArtifact(
         raw_filename=filename,
         artifact_id=artifact_id,
         group_id=group_id,
-        real_version=upstream_version,
-        upstream_version=upstream_version,
-        is_redhat_build=False,
+        real_version=version,
+        upstream_version=rh.upstream,
+        is_redhat_build=True,
+        redhat_build=rh.qualifier,
+        redhat_build_number=rh.build,
         group_id_verified=group_verified,
+        classifier=classifier,
+        redhat_family=rh.family,
+        name_prefix=prefix,
     )
 
 
@@ -269,7 +395,8 @@ def parse_redhat_artifact(
 
 
 def strip_redhat_suffix(version: str) -> str:
-    return RE_REDHAT_QUALIFIER.sub("", (version or "").strip())
+    rh = split_redhat_version(version)
+    return rh.upstream if rh else (version or "").strip()
 
 
 def veracode_version_candidates(version: str) -> list[str]:
@@ -293,48 +420,165 @@ def veracode_version_candidates(version: str) -> list[str]:
     return candidates
 
 
-RE_RHEL_TAG = re.compile(r"[.\-]rhel\d+(?=[.\-](?:redhat|jbossorg|fuse|eap)-\d+$)", re.IGNORECASE)
+class _ListItem(list):
+    pass
 
 
-def _tokenize_version(version: str) -> list[tuple[int, int | str]]:
-    cleaned = RE_RHEL_TAG.sub("", (version or "").strip())
-    tokens: list[tuple[int, int | str]] = []
-    for raw in RE_VERSION_TOKEN.findall(cleaned):
-        if raw.isdigit():
-            tokens.append((1, int(raw)))
+_Item = Union[int, str, _ListItem]
+
+_QUALIFIERS: tuple[str, ...] = ("alpha", "beta", "milestone", "rc", "snapshot", "", "sp")
+_QUALIFIER_ALIASES = {"ga": "", "final": "", "release": "", "cr": "rc"}
+_RELEASE_INDEX = str(_QUALIFIERS.index(""))
+_SHORT_QUALIFIERS = {"a": "alpha", "b": "beta", "m": "milestone"}
+_DIGITS = frozenset("0123456789")
+
+
+def _string_item(value: str, followed_by_digit: bool) -> str:
+    if followed_by_digit and len(value) == 1:
+        value = _SHORT_QUALIFIERS.get(value, value)
+    return _QUALIFIER_ALIASES.get(value, value)
+
+
+def _parse_item(is_digit: bool, text: str) -> _Item:
+    if is_digit:
+        return int(text)
+    return _string_item(text, False)
+
+
+def _comparable_qualifier(value: str) -> str:
+    if value in _QUALIFIERS:
+        return str(_QUALIFIERS.index(value))
+    return f"{len(_QUALIFIERS)}-{value}"
+
+
+def _sign(a: Any, b: Any) -> int:
+    return (a > b) - (a < b)
+
+
+def _is_null(item: _Item) -> bool:
+    if isinstance(item, _ListItem):
+        return len(item) == 0
+    if isinstance(item, int):
+        return item == 0
+    return _comparable_qualifier(item) == _RELEASE_INDEX
+
+
+def _normalize(items: _ListItem) -> None:
+    for i in range(len(items) - 1, -1, -1):
+        last = items[i]
+        if _is_null(last):
+            del items[i]
+        elif not isinstance(last, _ListItem):
+            break
+
+
+def _compare_items(left: _Item, right: Optional[_Item]) -> int:
+    if isinstance(left, _ListItem):
+        if right is None:
+            for item in left:
+                result = _compare_items(item, None)
+                if result:
+                    return result
+            return 0
+        if isinstance(right, _ListItem):
+            for idx in range(max(len(left), len(right))):
+                lhs = left[idx] if idx < len(left) else None
+                rhs = right[idx] if idx < len(right) else None
+                if lhs is None:
+                    result = 0 if rhs is None else -_compare_items(rhs, None)
+                else:
+                    result = _compare_items(lhs, rhs)
+                if result:
+                    return result
+            return 0
+        return -1 if isinstance(right, int) else 1
+    if isinstance(left, int):
+        if right is None:
+            return 0 if left == 0 else 1
+        if isinstance(right, int):
+            return _sign(left, right)
+        return 1
+    if right is None:
+        return _sign(_comparable_qualifier(left), _RELEASE_INDEX)
+    if isinstance(right, str):
+        return _sign(_comparable_qualifier(left), _comparable_qualifier(right))
+    return -1
+
+
+def parse_maven_version(version: str) -> _ListItem:
+    text = (version or "").strip().lower()
+    items = _ListItem()
+    current = items
+    stack: List[_ListItem] = [items]
+    is_digit = False
+    start = 0
+
+    def open_sublist() -> _ListItem:
+        sub = _ListItem()
+        current.append(sub)
+        stack.append(sub)
+        return sub
+
+    for i, char in enumerate(text):
+        if char == ".":
+            current.append(0 if i == start else _parse_item(is_digit, text[start:i]))
+            start = i + 1
+        elif char == "-":
+            current.append(0 if i == start else _parse_item(is_digit, text[start:i]))
+            start = i + 1
+            current = open_sublist()
+        elif char in _DIGITS:
+            if not is_digit and i > start:
+                if current:
+                    current = open_sublist()
+                current.append(_string_item(text[start:i], True))
+                start = i
+                current = open_sublist()
+            is_digit = True
         else:
-            lower = raw.lower()
-            rank = QUALIFIER_RANK.get(lower)
-            if rank is not None:
-                if rank == 0:
-                    continue
-                tokens.append((0, rank))
-            else:
-                tokens.append((0, lower))
-    while tokens and tokens[-1] == (1, 0):
-        tokens.pop()
-    return tokens
+            if is_digit and i > start:
+                current.append(_parse_item(True, text[start:i]))
+                start = i
+                current = open_sublist()
+            is_digit = False
+    if len(text) > start:
+        if not is_digit and current:
+            current = open_sublist()
+        current.append(_parse_item(is_digit, text[start:]))
+    while stack:
+        _normalize(stack.pop())
+    return items
+
+
+def canonical_maven_version(version: str) -> str:
+    def render(items: _ListItem) -> str:
+        out = ""
+        for item in items:
+            if out:
+                out += "-" if isinstance(item, _ListItem) else "."
+            out += render(item) if isinstance(item, _ListItem) else str(item)
+        return out
+
+    return render(parse_maven_version(version))
 
 
 def compare_versions(left: str, right: str) -> int:
-    t_left = _tokenize_version(left)
-    t_right = _tokenize_version(right)
-    max_len = max(len(t_left), len(t_right))
-    for i in range(max_len):
-        a = t_left[i] if i < len(t_left) else (1, 0)
-        b = t_right[i] if i < len(t_right) else (1, 0)
-        if a == b:
-            continue
-        if a[0] == b[0]:
-            if isinstance(a[1], int) and isinstance(b[1], int):
-                return -1 if a[1] < b[1] else 1
-            return -1 if str(a[1]) < str(b[1]) else 1
-        if a[0] == 0 and isinstance(a[1], int):
-            return -1 if a[1] < 0 else 1
-        if b[0] == 0 and isinstance(b[1], int):
-            return 1 if b[1] < 0 else -1
-        return -1 if a[0] < b[0] else 1
-    return 0
+    return _compare_items(parse_maven_version(left), parse_maven_version(right))
+
+
+maven_version_key = cmp_to_key(compare_versions)
+
+
+def same_redhat_line(left: RedHatVersion, right: RedHatVersion) -> bool:
+    return left.family == right.family and compare_versions(left.upstream, right.upstream) == 0
+
+
+def compare_redhat_builds(left: str, right: str) -> Optional[int]:
+    lhs = split_redhat_version(left)
+    rhs = split_redhat_version(right)
+    if lhs is None or rhs is None or not same_redhat_line(lhs, rhs):
+        return None
+    return _sign(lhs.build, rhs.build)
 
 
 def is_version_miscataloged(veracode_version: str, parsed: ParsedArtifact) -> bool:
@@ -349,53 +593,176 @@ def looks_like_quarkus_artifact(filename: str) -> bool:
     return "quarkus" in lower
 
 
-def _register_product_cpes(
-    artifact_id: str,
-    upstream_version: str,
-    is_redhat_build: bool,
-    redhat_build: str,
-    detected: list[str],
-) -> None:
-    if not is_redhat_build:
-        return
+REDHAT_CPE_PREFIX = "cpe:/a:redhat:"
+RE_MAJOR_MINOR = re.compile(r"^(\d+)\.(\d+)")
+RE_MAJOR = re.compile(r"^(\d+)")
+QUARKUS_PLATFORM_ARTIFACTS = frozenset(
+    {a for a, g in DEFAULT_MAVEN_GROUPS.items() if g == "io.quarkus" and a != "quarkus-security"}
+    | {
+        "quarkus-bootstrap-runner",
+        "quarkus-development-mode-spi",
+        "quarkus-core-deployment",
+        "quarkus-mutiny",
+        "quarkus-jackson",
+        "quarkus-vertx-http-deployment",
+    }
+)
+EAP_PRODUCTS: tuple[str, ...] = (
+    "jboss_enterprise_application_platform",
+    "jboss_enterprise_application_platform_els",
+    "jboss_enterprise_application_platform_eus",
+)
+EAP_SHARED_PREFIXES: tuple[str, ...] = ("jboss-", "wildfly-", "undertow-", "resteasy-")
 
-    def add(cpe: str) -> None:
-        if cpe not in detected:
-            detected.append(cpe)
 
+@dataclass(frozen=True)
+class ProductStream:
+    product: str
+    version: str = ""
+
+    @property
+    def cpe(self) -> str:
+        base = REDHAT_CPE_PREFIX + self.product
+        return f"{base}:{self.version}" if self.version else base
+
+    @property
+    def has_minor(self) -> bool:
+        return bool(RE_MAJOR_MINOR.match(self.version))
+
+
+def parse_product_cpe(cpe: str) -> Optional[ProductStream]:
+    parts = (cpe or "").strip().lower().split(":")
+    if len(parts) < 3 or parts[0] != "cpe" or parts[1] != "/a" or parts[2] != "redhat":
+        return None
+    product = parts[3] if len(parts) > 3 else ""
+    version = parts[4] if len(parts) > 4 else ""
+    return ProductStream(product, version)
+
+
+def same_stream(entry: ProductStream, app: ProductStream) -> bool:
+    return bool(app.product) and entry.product == app.product and app.has_minor and entry.version == app.version
+
+
+def overlapping_stream(entry: ProductStream, app: ProductStream) -> bool:
+    if not app.product:
+        return True
+    if entry.product != app.product:
+        return False
+    if not app.version or not entry.version or entry.version == app.version:
+        return True
+    return entry.version.startswith(app.version + ".") or app.version.startswith(entry.version + ".")
+
+
+def _major_minor(version: str) -> str:
+    match = RE_MAJOR_MINOR.match(version or "")
+    return f"{int(match.group(1))}.{int(match.group(2))}" if match else ""
+
+
+def _major(version: str) -> int:
+    match = RE_MAJOR.match(version or "")
+    return int(match.group(1)) if match else -1
+
+
+@dataclass
+class _ProductSignals:
+    strong: list[ProductStream] = field(default_factory=list)
+    weak: list[ProductStream] = field(default_factory=list)
+    quarkus_versions: list[str] = field(default_factory=list)
+    quarkus_seen: bool = False
+
+
+def _classify_artifact(group: Optional[str], artifact_id: str, upstream: str, family: str, signals: _ProductSignals) -> None:
     art = artifact_id.lower()
-    major = upstream_version.split(".", 1)[0] if upstream_version else ""
-
-    if "camel-quarkus" in art or "quarkus-camel" in art:
-        add(f"cpe:/a:redhat:camel_quarkus:{major}" if major.isdigit() else "cpe:/a:redhat:camel_quarkus:")
-        add("cpe:/a:redhat:apache_camel_quarkus:")
-    elif art.startswith("quarkus-"):
-        add(f"cpe:/a:redhat:quarkus:{major}" if major.isdigit() else "cpe:/a:redhat:quarkus:")
+    grp = (group or "").lower()
+    minor = _major_minor(upstream)
+    major = _major(upstream)
+    if art.startswith("camel-quarkus-") or grp == "org.apache.camel.quarkus":
+        signals.strong.append(ProductStream("apache_camel_quarkus", minor))
+    elif art.startswith("quarkus-") and grp in ("", "io.quarkus"):
+        signals.quarkus_seen = True
+        if art in QUARKUS_PLATFORM_ARTIFACTS and minor:
+            signals.quarkus_versions.append(minor)
+    elif art.startswith("camel-spring-boot") or grp == "org.apache.camel.springboot":
+        signals.strong.append(ProductStream("camel_spring_boot" if major == 3 else "apache_camel_spring_boot", minor))
     elif art.startswith("camel-"):
-        add("cpe:/a:redhat:camel:")
-        add("cpe:/a:redhat:apache_camel")
-        add("cpe:/a:redhat:jboss_fuse:")
+        if family.startswith("fuse"):
+            signals.strong.append(ProductStream("jboss_fuse", "7"))
+        elif major == 2:
+            signals.strong.append(ProductStream("jboss_fuse"))
     elif art.startswith("keycloak-"):
-        add("cpe:/a:redhat:build_keycloak:")
-        add("cpe:/a:redhat:rhbk:")
-        add("cpe:/a:redhat:red_hat_single_sign_on:")
-    elif art.startswith(("jboss-", "wildfly-", "undertow-", "resteasy-")) or "eap" in redhat_build.lower():
-        add("cpe:/a:redhat:jboss_enterprise_application_platform:")
-    elif art.startswith(("kafka-", "artemis-")):
-        add("cpe:/a:redhat:amq_streams:")
-        add("cpe:/a:redhat:amq_broker:")
-        add("cpe:/a:redhat:streams_for_apache_kafka")
+        if major >= 22:
+            signals.strong.append(ProductStream("build_keycloak", minor))
+        elif major >= 0:
+            signals.strong.append(ProductStream("red_hat_single_sign_on", "7"))
+    elif family.startswith("eap"):
+        signals.strong.extend(ProductStream(p) for p in EAP_PRODUCTS)
+    elif art.startswith(EAP_SHARED_PREFIXES):
+        signals.weak.extend(ProductStream(p) for p in EAP_PRODUCTS)
+    elif art == "artemis-server" or family.startswith("amq"):
+        signals.strong.append(ProductStream("amq_broker", "7"))
+    elif art.startswith("artemis-"):
+        signals.weak.append(ProductStream("amq_broker", "7"))
+    elif art.startswith(("kafka_2.", "strimzi-")):
+        signals.strong.append(ProductStream("amq_streams"))
     elif art.startswith("infinispan-"):
-        add("cpe:/a:redhat:jboss_data_grid:")
+        signals.weak.append(ProductStream("jboss_data_grid"))
     elif art.startswith("spring-"):
-        add("cpe:/a:redhat:openshift_application_runtimes:")
+        signals.weak.append(ProductStream("support_for_springboot"))
+
+
+def _signals_to_cpes(signals: _ProductSignals) -> tuple[str, ...]:
+    streams = list(signals.strong)
+    for version in signals.quarkus_versions:
+        streams.append(ProductStream("quarkus", version))
+    if signals.quarkus_seen and not signals.quarkus_versions:
+        streams.append(ProductStream("quarkus"))
+    if not signals.quarkus_seen:
+        streams.extend(signals.weak)
+    versioned = {s.product for s in streams if s.version}
+    out: list[str] = []
+    for stream in streams:
+        if not stream.version and stream.product in versioned:
+            continue
+        if stream.cpe not in out:
+            out.append(stream.cpe)
+    return tuple(out)
+
+
+def _sbom_component_identity(comp: dict[str, Any]) -> Optional[tuple[Optional[str], str, str]]:
+    name = str(comp.get("name") or "")
+    version = str(comp.get("version") or "")
+    purl_match = RE_PURL_MAVEN.match(unquote(str(comp.get("purl") or "")))
+    if purl_match:
+        return purl_match.group("group"), purl_match.group("artifact") or name, purl_match.group("version") or version
+    parsed = parse_maven_artifact(name)
+    if parsed is not None:
+        return parsed.group_id if parsed.group_id_verified else None, parsed.artifact_id, parsed.real_version
+    if name and version:
+        return str(comp.get("group") or "") or None, name, version
+    return None
+
+
+def _sbom_file_path_identity(
+    comp: dict[str, Any], identity: Optional[tuple[Optional[str], str, str]]
+) -> Optional[tuple[Optional[str], str, str]]:
+    for prop in comp.get("properties") or []:
+        if not isinstance(prop, dict) or str(prop.get("name") or "").strip().lower() != "file path":
+            continue
+        value = str(prop.get("value") or "")
+        basename = re.split(r"[/\\]|#zip:", value)[-1]
+        parsed = parse_maven_artifact(basename)
+        if parsed is None or not parsed.is_redhat_build:
+            continue
+        group = identity[0] if identity and identity[1] == parsed.artifact_id else None
+        return group, parsed.artifact_id, parsed.real_version
+    return None
 
 
 def detect_app_redhat_products(
     findings: Iterable[dict[str, Any]],
     sbom_cyclonedx: Optional[dict[str, Any]] = None,
 ) -> tuple[tuple[str, ...], bool, bool]:
-    detected: list[str] = []
+    signals = _ProductSignals()
     has_rh_artifacts = False
     has_quarkus = False
 
@@ -403,50 +770,18 @@ def detect_app_redhat_products(
         for comp in sbom_cyclonedx.get("components") or []:
             if not isinstance(comp, dict):
                 continue
-            name = str(comp.get("name") or "")
-            version = str(comp.get("version") or "")
-            purl = unquote(str(comp.get("purl") or ""))
-            if "quarkus" in name.lower() or "quarkus" in purl.lower():
+            if "quarkus" in (str(comp.get("name") or "") + str(comp.get("purl") or "")).lower():
                 has_quarkus = True
-
-            purl_match = RE_PURL_MAVEN.match(purl)
-            if purl_match:
-                art = purl_match.group("artifact") or name
-                ver = purl_match.group("version") or version
-                is_rh = bool(RE_REDHAT_QUALIFIER.search(ver))
-                if is_rh:
-                    has_rh_artifacts = True
-                    rh_m = RE_REDHAT_QUALIFIER.search(ver)
-                    _register_product_cpes(
-                        art,
-                        strip_redhat_suffix(ver),
-                        True,
-                        rh_m.group(0).lstrip(".-") if rh_m else "",
-                        detected,
-                    )
+            identity = _sbom_component_identity(comp)
+            rh = split_redhat_version(identity[2]) if identity else None
+            if rh is None:
+                identity = _sbom_file_path_identity(comp, identity)
+                rh = split_redhat_version(identity[2]) if identity else None
+            if identity is None or rh is None:
                 continue
-
-            parsed_sbom = parse_maven_artifact(name)
-            if parsed_sbom:
-                if parsed_sbom.is_redhat_build:
-                    has_rh_artifacts = True
-                    _register_product_cpes(
-                        parsed_sbom.artifact_id,
-                        parsed_sbom.upstream_version,
-                        True,
-                        parsed_sbom.redhat_build,
-                        detected,
-                    )
-            elif version and RE_REDHAT_QUALIFIER.search(version):
-                has_rh_artifacts = True
-                rh_m = RE_REDHAT_QUALIFIER.search(version)
-                _register_product_cpes(
-                    name,
-                    strip_redhat_suffix(version),
-                    True,
-                    rh_m.group(0).lstrip(".-") if rh_m else "",
-                    detected,
-                )
+            group, artifact, _ = identity
+            has_rh_artifacts = True
+            _classify_artifact(group, artifact, rh.upstream, rh.family, signals)
 
     for finding in findings:
         details = finding.get("finding_details") or {}
@@ -454,16 +789,10 @@ def detect_app_redhat_products(
         if looks_like_quarkus_artifact(fname):
             has_quarkus = True
         parsed = parse_maven_artifact(fname)
-        if parsed is None:
+        if parsed is None or not parsed.is_redhat_build:
             continue
-        if parsed.is_redhat_build:
-            has_rh_artifacts = True
-            _register_product_cpes(
-                parsed.artifact_id,
-                parsed.upstream_version,
-                True,
-                parsed.redhat_build,
-                detected,
-            )
+        has_rh_artifacts = True
+        group = parsed.group_id if parsed.group_id_verified else None
+        _classify_artifact(group, parsed.artifact_id, parsed.upstream_version, parsed.redhat_family, signals)
 
-    return tuple(detected), has_rh_artifacts, has_quarkus
+    return _signals_to_cpes(signals), has_rh_artifacts, has_quarkus
