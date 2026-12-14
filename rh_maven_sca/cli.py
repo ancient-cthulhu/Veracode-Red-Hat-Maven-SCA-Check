@@ -1,48 +1,144 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import math
+import os
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
-from .engine import RedHatMavenScaTriager, RunConfig
+from .engine import (
+    LedgerError,
+    OutputPathError,
+    RedHatMavenScaTriager,
+    RunConfig,
+    RunSummary,
+    check_plan_compatible,
+    default_plan_path,
+    default_recon_path,
+    executed_plan_path,
+    load_plan,
+    preflight_output,
+)
 from .evidence import DiskJsonCache, EvidenceResolver, RuleBook
+from .parser import parse_product_cpe
 from .veracode_client import (
+    RunInterrupted,
     VeracodeApiError,
     VeracodeAuthError,
     VeracodeClient,
+    VeracodeRegionError,
     detect_api_base,
     resolve_veracode_credentials,
 )
 
 VALID_MODES = ("dry-run", "comment", "propose", "approve", "propose-and-approve")
 VALID_MITIGATION_ACTIONS = ("FP", "BYENV", "BYDESIGN", "ACCEPTRISK")
+CACHE_DIR_NAME = "veracode-rh-maven-sca"
 RE_UUID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
 
 
+class UsageError(ValueError):
+    pass
+
+
+@dataclass
+class Prepared:
+    config: RunConfig
+    rules: RuleBook
+    cache_dir: Path
+    output_csv: Path
+    plan_json: Path
+    recon_csv: Path
+    from_plan: Optional[Path] = None
+    file_guids: list[str] = field(default_factory=list)
+    file_names: list[str] = field(default_factory=list)
+
+
+def describe_principal(principal: dict[str, object]) -> str:
+    name = str(principal.get("username") or principal.get("user_name") or "unknown user")
+    org = str(principal.get("organizationName") or "").strip()
+    return f"{name} ({org})" if org else name
+
+
+def default_cache_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        return Path(base or (Path.home() / "AppData" / "Local")) / CACHE_DIR_NAME
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return Path(xdg) / CACHE_DIR_NAME if xdg else Path.home() / ".cache" / CACHE_DIR_NAME
+
+
+def _positive_finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number greater than 0, got {text!r}")
+    return value
+
+
+def _int_in_range(minimum: int, maximum: Optional[int] = None) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid integer: {text!r}") from None
+        if value < minimum or (maximum is not None and value > maximum):
+            bounds = f"between {minimum} and {maximum}" if maximum is not None else f">= {minimum}"
+            raise argparse.ArgumentTypeError(f"must be {bounds}, got {value}")
+        return value
+
+    return parse
+
+
+def _non_blank(text: str) -> str:
+    value = text.strip()
+    if not value:
+        raise argparse.ArgumentTypeError("must not be blank")
+    return value
+
+
+def _product_cpe(text: str) -> str:
+    value = text.strip().lower()
+    stream = parse_product_cpe(value)
+    if stream is None or not stream.product:
+        raise argparse.ArgumentTypeError(f"expected a Red Hat product CPE such as cpe:/a:redhat:quarkus:3.20, got {text!r}")
+    return value
+
+
+def _name_list(text: str) -> list[str]:
+    names = [n.strip() for n in text.split(",") if n.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError(f"must name at least one application, got {text!r}")
+    return names
+
+
 def parse_apps_file(path: Path) -> tuple[list[str], list[str]]:
+    data = path.read_bytes()
+    encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise UsageError(
+            f"--apps-file {path} is not UTF-8 or UTF-16 text ({exc.reason} at byte {exc.start}); save it as UTF-8"
+        ) from exc
     guids: list[str] = []
     names: list[str] = []
-    seen_guids: set[str] = set()
-    seen_names: set[str] = set()
-    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith("#") or line.lower() in seen:
             continue
-        if RE_UUID.match(line):
-            key = line.lower()
-            if key not in seen_guids:
-                seen_guids.add(key)
-                guids.append(line)
-        else:
-            key = line.lower()
-            if key not in seen_names:
-                seen_names.add(key)
-                names.append(line)
+        seen.add(line.lower())
+        (guids if RE_UUID.match(line) else names).append(line)
     return guids, names
 
 
@@ -52,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Companion utility to enrich and triage Veracode SCA Upload & Scan findings on "
             "Red Hat enterprise Maven artifacts (Quarkus, Camel, JBoss EAP, Keycloak, AMQ, etc.) "
-            "against Red Hat CSAF VEX, Red Hat Security Data API, GitHub Advisories, and OSV.dev."
+            "against the Red Hat CSAF VEX feed and OSV.dev."
         ),
     )
 
@@ -60,19 +156,22 @@ def build_parser() -> argparse.ArgumentParser:
     app_grp = scope.add_mutually_exclusive_group()
     app_grp.add_argument(
         "--app-name",
+        type=_name_list,
         help="Comma-separated Veracode application profile names (case-insensitive exact match).",
     )
     app_grp.add_argument(
         "--app-guid",
+        type=_non_blank,
         help="Single Veracode application GUID.",
     )
     app_grp.add_argument(
         "--apps-file",
+        type=_non_blank,
         help="File with one Veracode application GUID or exact name per line (# comments and blank lines ignored).",
     )
     scope.add_argument(
         "--max-apps",
-        type=int,
+        type=_int_in_range(1),
         default=None,
         help="Limit number of applications processed.",
     )
@@ -80,7 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-sandbox",
         action="store_true",
         default=False,
-        help="Also inspect sandbox SCA findings (note: SCA annotations apply at application level).",
+        help=(
+            "Also inspect sandbox SCA findings. Write modes skip findings found only in a sandbox "
+            "(SANDBOX_ONLY): SCA annotations apply at application level."
+        ),
     )
     scope.add_argument(
         "--include-closed",
@@ -127,7 +229,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-non-matched",
         action="store_true",
         default=False,
-        help="Include evaluated findings that did not match VEX/Hydra/OSV/rules in the output CSV.",
+        help=(
+            "Include evaluated findings that did not match in the output CSV "
+            "(EVIDENCE_UNAVAILABLE and EVALUATION_ERROR rows are always included)."
+        ),
     )
 
     actions = p.add_argument_group("Execution Mode and Mutations")
@@ -139,34 +244,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     actions.add_argument(
         "--from-plan",
+        type=_non_blank,
         default=None,
         help=(
-            "Two-phase execution: apply --mode strictly to a reviewed *_plan.json file "
-            "generated by a previous dry-run instead of re-evaluating findings live."
+            "Two-phase execution: apply --mode to the items of a reviewed *_plan.json that have a planned action, "
+            "no skip_reason and \"skip\": false. Each item is re-checked against the live finding and current "
+            "evidence before writing; the comment is regenerated."
         ),
     )
     actions.add_argument(
         "--mitigation-action",
         choices=VALID_MITIGATION_ACTIONS,
         default="FP",
-        help="Veracode SCA mitigation action for propose / propose-and-approve (default: FP).",
+        help="Veracode SCA mitigation action for propose / approve / propose-and-approve (default: FP).",
     )
     actions.add_argument(
         "--max-mutations",
-        type=int,
+        type=_int_in_range(1),
         default=None,
-        help="Safety cap on number of Veracode API mutations executed in one run.",
+        help="Safety cap on the number of Veracode write requests (POSTs) in one run; propose-and-approve uses 2 per finding.",
     )
     actions.add_argument(
         "--force",
         action="store_true",
         default=False,
-        help="Ignore idempotency checks (already commented / proposed / accepted).",
+        help=(
+            "Redo comment/propose idempotency skips (already commented / proposed / accepted). "
+            "Never overrides REJECTED findings, proposals made by others, or the annotations-fetch guard."
+        ),
     )
     actions.add_argument(
         "--comment-prefix",
         default="",
-        help="Optional custom prefix (e.g. ticket or PER ID) prepended to comments.",
+        help="Optional custom prefix (e.g. ticket or PER ID) placed after the [RH-VEX-AUTO] marker in comments.",
     )
 
     evidence = p.add_argument_group("Evidence Sources and Caching")
@@ -178,38 +288,62 @@ def build_parser() -> argparse.ArgumentParser:
     evidence.add_argument(
         "--cpe-prefix",
         action="append",
+        type=_product_cpe,
         default=None,
         help=(
-            "Pin Red Hat CPE prefix(es) to match in CSAF VEX / Hydra (repeatable). "
-            "If omitted, CPEs are auto-detected per application via SBOM/findings."
+            "Pin the app's Red Hat product stream(s) (repeatable), e.g. cpe:/a:redhat:quarkus:3.20. "
+            "Matching is per product name and minor version; a major-only CPE such as cpe:/a:redhat:quarkus:3 "
+            "only blocks or reports conflicts. If omitted, streams are auto-detected per application via SBOM/findings."
+        ),
+    )
+    evidence.add_argument(
+        "--no-legacy-vex",
+        action="store_true",
+        default=False,
+        help=(
+            "Read only the Red Hat CSAF VEX feed (/vex-feed/). By default the deprecated /vex/ documents are also "
+            "read, for 'fixed' entries only, when the feed gives no match."
         ),
     )
     evidence.add_argument(
         "--cache-dir",
-        default=".cache/veracode_redhat_sca",
-        help="Directory for cached Red Hat CSAF VEX, Hydra, GitHub Advisory, OSV responses, and comment ledger.",
+        default=None,
+        help=(
+            "Directory for cached Red Hat CSAF VEX documents (revalidated with ETag/Last-Modified), "
+            "OSV responses and the comment ledger "
+            f"(default: %%LOCALAPPDATA%%\\{CACHE_DIR_NAME} on Windows, "
+            f"$XDG_CACHE_HOME/{CACHE_DIR_NAME} or ~/.cache/{CACHE_DIR_NAME} elsewhere)."
+        ),
     )
     evidence.add_argument(
         "--cache-ttl",
-        type=int,
+        type=_int_in_range(0),
         default=86400,
-        help="Cache TTL in seconds (default: 86400 = 24h; 0 = never expire).",
+        help=(
+            "OSV response cache TTL in seconds (default: 86400 = 24h; 0 = never expire). "
+            "Red Hat VEX documents are revalidated on every run."
+        ),
     )
     evidence.add_argument(
         "--offline",
         action="store_true",
         default=False,
-        help="Do not query Red Hat, GitHub, or OSV over the network; use local cache and --rules only.",
+        help=(
+            "Use cached Red Hat VEX / OSV responses and --rules only. Findings whose evidence is not cached "
+            "become EVIDENCE_UNAVAILABLE."
+        ),
     )
 
     output = p.add_argument_group("Output")
     output.add_argument(
         "--output",
+        type=_non_blank,
         default="veracode_redhat_sca_report.csv",
         help="Primary CSV report path (default: veracode_redhat_sca_report.csv).",
     )
     output.add_argument(
         "--plan-json",
+        type=_non_blank,
         default=None,
         help="Optional path for structured JSON action plan (default: <output_stem>_plan.json).",
     )
@@ -239,19 +373,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     conn.add_argument(
         "--rate-limit",
-        type=float,
+        type=_positive_finite_float,
         default=3.5,
         help="Max Veracode API requests per second (default: 3.5).",
     )
     conn.add_argument(
         "--max-workers",
-        type=int,
+        type=_int_in_range(1),
         default=6,
-        help="Concurrent worker threads per application batch (default: 6).",
+        help="Applications processed concurrently (default: 6).",
     )
     conn.add_argument(
         "--page-size",
-        type=int,
+        type=_int_in_range(1, 500),
         default=500,
         help="Veracode pagination page size 1-500 (default: 500).",
     )
@@ -263,110 +397,69 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _validate_output_path(path: Path) -> None:
-    if path.exists() and path.is_dir():
-        raise ValueError(f"Output path is a directory: {path}")
-    parent = path.parent if str(path.parent) else Path(".")
-    if not parent.exists():
-        parent.mkdir(parents=True, exist_ok=True)
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if args.max_apps is not None and args.max_apps < 1:
-        print("Error: --max-apps must be >= 1.", file=sys.stderr)
-        return 2
-    if args.max_mutations is not None and args.max_mutations < 1:
-        print("Error: --max-mutations must be >= 1.", file=sys.stderr)
-        return 2
-    if args.page_size < 1 or args.page_size > 500:
-        print("Error: --page-size must be between 1 and 500.", file=sys.stderr)
-        return 2
-
-    apps_file_guids: list[str] = []
-    apps_file_names: list[str] = []
-    if args.apps_file:
-        apps_file_path = Path(args.apps_file).resolve()
-        if not apps_file_path.is_file():
-            print(f"Error: --apps-file not found: {apps_file_path}", file=sys.stderr)
-            return 2
+def _configure_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
         try:
-            apps_file_guids, apps_file_names = parse_apps_file(apps_file_path)
-        except OSError as exc:
-            print(f"Error reading --apps-file: {exc}", file=sys.stderr)
-            return 2
-        if not apps_file_guids and not apps_file_names:
-            print(f"Error: --apps-file contains no application entries: {apps_file_path}", file=sys.stderr)
-            return 2
+            reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass
 
-    from_plan_path: Optional[Path] = None
-    if args.from_plan:
-        from_plan_path = Path(args.from_plan).resolve()
-        if not from_plan_path.is_file():
-            print(f"Error: --from-plan file not found: {from_plan_path}", file=sys.stderr)
-            return 2
 
+def _same_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+
+
+def _resolve_output_paths(args: argparse.Namespace, from_plan: Optional[Path]) -> tuple[Path, Path, Path]:
     output_csv = Path(args.output).resolve()
-    plan_json = Path(args.plan_json).resolve() if args.plan_json else None
-    try:
-        _validate_output_path(output_csv)
-        if plan_json:
-            _validate_output_path(plan_json)
-    except Exception as exc:
-        print(f"Error: invalid output path: {exc}", file=sys.stderr)
-        return 2
+    if args.plan_json:
+        plan_json = Path(args.plan_json).resolve()
+    else:
+        plan_json = default_plan_path(output_csv)
+        if from_plan is not None and _same_path(plan_json, from_plan):
+            plan_json = executed_plan_path(output_csv, args.mode)
+    recon_csv = default_recon_path(output_csv)
+    named = [("--output", output_csv), ("plan JSON", plan_json), ("reconciliation CSV", recon_csv)]
+    if from_plan is not None:
+        named.append(("--from-plan", from_plan))
+    for index, (label_a, path_a) in enumerate(named):
+        for label_b, path_b in named[index + 1:]:
+            if _same_path(path_a, path_b):
+                raise UsageError(f"{label_a} and {label_b} are the same file ({path_a}); use different paths")
+    return output_csv, plan_json, recon_csv
 
+
+def _preflight(path: Path) -> Path:
+    try:
+        usable, warning = preflight_output(path)
+    except OutputPathError as exc:
+        raise UsageError(f"invalid output path: {exc}") from exc
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
+    return usable
+
+
+def _load_rules(args: argparse.Namespace) -> RuleBook:
     try:
         rules = RuleBook.from_file(args.rules)
-    except Exception as exc:
-        print(f"Error loading --rules file: {exc}", file=sys.stderr)
-        return 2
-
+    except (ValueError, OSError, TypeError, AttributeError, KeyError) as exc:
+        raise UsageError(f"cannot load --rules {args.rules}: {type(exc).__name__}: {exc}") from exc
     if args.cpe_prefix:
         rules.cpe_prefixes = tuple(args.cpe_prefix)
+    return rules
 
-    try:
-        api_id, api_secret = resolve_veracode_credentials(profile=args.profile)
-        base_url = detect_api_base(api_id, override_base=args.api_base)
-    except VeracodeAuthError as exc:
-        print(f"Authentication error: {exc}", file=sys.stderr)
-        return 1
 
-    client = VeracodeClient(
-        api_key_id=api_id,
-        api_key_secret=api_secret,
-        base_url=base_url,
-        rate_limit_rps=args.rate_limit,
-        ca_cert=args.ca_cert,
-    )
-
-    try:
-        client.healthcheck()
-    except (VeracodeAuthError, VeracodeApiError) as exc:
-        print(f"Veracode connectivity/auth check failed ({base_url}): {exc}", file=sys.stderr)
-        return 1
-
-    cve_filter = frozenset(
-        c.strip().upper() for c in (args.cve or "").split(",") if c.strip()
-    )
-    cache_dir = Path(args.cache_dir)
-    cache = DiskJsonCache(cache_dir, ttl_seconds=args.cache_ttl)
-    resolver = EvidenceResolver(
-        rules=rules,
-        cache=cache,
-        offline=args.offline,
-        ca_cert=args.ca_cert,
-    )
-    config = RunConfig(
+def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
+    return RunConfig(
         mode=args.mode,
         mitigation_action=args.mitigation_action,
         include_sandbox=args.include_sandbox,
         include_closed=args.include_closed,
         violates_policy_only=args.violates_policy,
         severity_gte=args.severity_gte,
-        cve_filter=cve_filter,
+        cve_filter=frozenset(c.strip().upper() for c in (args.cve or "").split(",") if c.strip()),
         require_quarkus_app=args.require_quarkus_app,
         redhat_jars_only=args.redhat_jars_only,
         use_sbom=not args.no_sbom,
@@ -381,142 +474,285 @@ def main(argv: Optional[list[str]] = None) -> int:
         ledger_path=cache_dir / "commented_ledger.json",
     )
 
-    triager = RedHatMavenScaTriager(client, resolver, config)
 
-    effective_plan = plan_json or output_csv.with_name(f"{output_csv.stem}_plan.json")
-
+def _read_apps_file(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    if not args.apps_file:
+        return [], []
+    path = Path(args.apps_file).resolve()
+    if not path.is_file():
+        raise UsageError(f"--apps-file not found: {path}")
     try:
-        if from_plan_path is not None:
-            if effective_plan.resolve() == from_plan_path.resolve():
-                effective_plan = output_csv.with_name(f"{output_csv.stem}_{config.mode}_executed_plan.json")
-            app_names_filter: Optional[frozenset[str]] = None
-            app_guids_filter: Optional[frozenset[str]] = None
-            if args.app_name:
-                app_names_filter = frozenset(n.strip().lower() for n in args.app_name.split(",") if n.strip())
-            elif args.apps_file:
-                if apps_file_guids:
-                    app_guids_filter = frozenset(g.lower() for g in apps_file_guids)
-                if apps_file_names:
-                    app_names_filter = frozenset(n.lower() for n in apps_file_names)
-            print(f"Veracode API Base : {base_url}")
-            print(f"Mode              : {config.mode} (from reviewed plan: {from_plan_path})")
-            try:
-                summary, _, _ = triager.run_from_plan(
-                    input_plan_path=from_plan_path,
-                    output_csv=output_csv,
-                    plan_json=effective_plan,
-                    app_guid_filter=args.app_guid.strip() if args.app_guid else None,
-                    app_guids_filter=app_guids_filter,
-                    app_names_filter=app_names_filter,
-                )
-            except (ValueError, OSError) as exc:
-                print(f"Error reading --from-plan file: {exc}", file=sys.stderr)
-                return 2
-        else:
-            try:
-                if args.app_guid:
-                    applications = [client.get_application(args.app_guid.strip())]
-                elif args.apps_file:
-                    resolved_by_guid: dict[str, dict[str, object]] = {}
-                    for guid in apps_file_guids:
-                        try:
-                            app_obj = client.get_application(guid)
-                            resolved_by_guid[str(app_obj["guid"])] = app_obj
-                        except VeracodeApiError as exc:
-                            if exc.status_code == 404:
-                                print(f"Warning: requested application GUID not found: {guid}", file=sys.stderr)
-                            else:
-                                raise
-                    if apps_file_names:
-                        named_apps = client.list_applications(
-                            app_names=apps_file_names,
-                            page_size=args.page_size,
-                        )
-                        matched_names = {
-                            ((a.get("profile") or {}).get("name") or "").strip().lower()
-                            for a in named_apps
-                        }
-                        missing = [n for n in apps_file_names if n.lower() not in matched_names]
-                        if missing:
-                            print(
-                                f"Warning: requested application name(s) not found: {', '.join(missing)}",
-                                file=sys.stderr,
-                            )
-                        for app_obj in named_apps:
-                            resolved_by_guid[str(app_obj["guid"])] = app_obj
-                    applications = list(resolved_by_guid.values())
-                    applications.sort(key=lambda a: ((a.get("profile") or {}).get("name") or "").lower())
-                    if args.max_apps is not None:
-                        applications = applications[:args.max_apps]
-                else:
-                    app_names = (
-                        [n.strip() for n in args.app_name.split(",") if n.strip()]
-                        if args.app_name
-                        else None
-                    )
-                    applications = client.list_applications(
-                        app_names=app_names,
-                        max_apps=args.max_apps,
-                        page_size=args.page_size,
-                    )
-                    if app_names:
-                        matched_names = {
-                            ((a.get("profile") or {}).get("name") or "").strip().lower()
-                            for a in applications
-                        }
-                        missing = [n for n in app_names if n.lower() not in matched_names]
-                        if missing:
-                            print(
-                                f"Warning: requested application name(s) not found: {', '.join(missing)}",
-                                file=sys.stderr,
-                            )
-            except (VeracodeAuthError, VeracodeApiError) as exc:
-                print(f"Failed to list applications: {exc}", file=sys.stderr)
-                return 1
+        guids, names = parse_apps_file(path)
+    except OSError as exc:
+        raise UsageError(f"cannot read --apps-file {path}: {exc}") from exc
+    if not guids and not names:
+        raise UsageError(f"--apps-file contains no application entries: {path}")
+    return guids, names
 
-            cpe_display = (
-                ", ".join(rules.cpe_prefixes)
-                if rules.cpe_prefixes
-                else "AUTO (SBOM + per-app detection + exact Red Hat PURLs)"
-            )
-            print(f"Veracode API Base : {base_url}")
-            print(f"Mode              : {config.mode} (mitigation action: {config.mitigation_action})")
-            print(f"Applications      : {len(applications)}")
-            print(f"Red Hat CPEs      : {cpe_display}")
-            print(f"SBOM Detection    : {'enabled' if config.use_sbom else 'disabled (--no-sbom)'}")
-            print(
-                f"Bundled JARs      : {'disabled (--redhat-jars-only)' if config.redhat_jars_only else 'enabled on Red Hat apps (exact VEX matches only)'}"
-            )
-            print(f"Offline Evidence  : {args.offline}")
 
-            summary, _, _ = triager.run(
-                applications=applications,
-                output_csv=output_csv,
-                plan_json=plan_json,
-            )
+def _read_plan(args: argparse.Namespace, config: RunConfig) -> Optional[Path]:
+    if not args.from_plan:
+        return None
+    path = Path(args.from_plan).resolve()
+    if not path.is_file():
+        raise UsageError(f"--from-plan file not found: {path}")
+    try:
+        plan = load_plan(path)
+        check_plan_compatible(plan, config)
+    except (ValueError, OSError) as exc:
+        raise UsageError(f"--from-plan {path}: {exc}") from exc
+    return path
+
+
+def prepare(args: argparse.Namespace) -> Prepared:
+    if args.mode == "propose-and-approve" and args.max_mutations is not None and args.max_mutations < 2:
+        raise UsageError("--mode propose-and-approve sends 2 writes per finding; use --max-mutations 2 or more")
+    file_guids, file_names = _read_apps_file(args)
+    cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else default_cache_dir()
+    config = _build_config(args, cache_dir)
+    from_plan = _read_plan(args, config)
+    output_csv, plan_json, recon_csv = _resolve_output_paths(args, from_plan)
+    rules = _load_rules(args)
+    return Prepared(
+        config=config,
+        rules=rules,
+        cache_dir=cache_dir,
+        output_csv=_preflight(output_csv),
+        plan_json=_preflight(plan_json),
+        recon_csv=_preflight(recon_csv),
+        from_plan=from_plan,
+        file_guids=file_guids,
+        file_names=file_names,
+    )
+
+
+def _connect(args: argparse.Namespace) -> tuple[VeracodeClient, str]:
+    api_id, api_secret = resolve_veracode_credentials(profile=args.profile)
+    base_url = detect_api_base(api_id, override_base=args.api_base)
+    client = VeracodeClient(
+        api_key_id=api_id,
+        api_key_secret=api_secret,
+        base_url=base_url,
+        rate_limit_rps=args.rate_limit,
+        ca_cert=args.ca_cert,
+    )
+    return client, base_url
+
+
+def _check_identity(client: VeracodeClient, base_url: str) -> Optional[int]:
+    try:
+        principal = client.get_principal()
     except VeracodeAuthError as exc:
-        print(f"Fatal authentication/permission error: {exc}", file=sys.stderr)
+        print(
+            f"Veracode authentication failed ({base_url}): {exc}. "
+            "Check the API ID/key, the --profile section and the account's API roles.",
+            file=sys.stderr,
+        )
         return 1
-    except KeyboardInterrupt:
-        print("Interrupted by user.", file=sys.stderr)
-        return 130
+    except VeracodeApiError as exc:
+        print(f"Veracode connectivity check failed ({base_url}): {exc}", file=sys.stderr)
+        return 1
+    print(f"Veracode Identity : {describe_principal(principal)}")
+    return None
 
-    recon_path = output_csv.with_name(f"{output_csv.stem}_reconciliation.csv")
 
+def _names_missing(requested: list[str], apps: list[dict[str, Any]]) -> list[str]:
+    found = {str(((a.get("profile") or {}).get("name")) or "").strip().lower() for a in apps}
+    return [n for n in requested if n.lower() not in found]
+
+
+def _apps_by_guid(client: VeracodeClient, guids: list[str], missing: list[str]) -> list[dict[str, Any]]:
+    apps: list[dict[str, Any]] = []
+    for guid in guids:
+        try:
+            apps.append(client.get_application(guid))
+        except VeracodeApiError as exc:
+            if exc.status_code != 404:
+                raise
+            missing.append(guid)
+    return apps
+
+
+def select_applications(
+    client: VeracodeClient, args: argparse.Namespace, prepared: Prepared
+) -> tuple[list[dict[str, Any]], list[str]]:
+    missing: list[str] = []
+    if args.app_guid:
+        apps = _apps_by_guid(client, [args.app_guid], missing)
+    elif args.apps_file:
+        apps = _apps_by_guid(client, prepared.file_guids, missing)
+        if prepared.file_names:
+            named = client.list_applications(app_names=prepared.file_names, page_size=args.page_size)
+            missing.extend(_names_missing(prepared.file_names, named))
+            apps.extend(named)
+    else:
+        apps = client.list_applications(app_names=args.app_name, page_size=args.page_size)
+        if args.app_name:
+            missing.extend(_names_missing(args.app_name, apps))
+    unique: dict[str, dict[str, Any]] = {}
+    for app in apps:
+        unique.setdefault(str(app.get("guid") or "").lower(), app)
+    ordered = sorted(
+        unique.values(),
+        key=lambda a: (str(((a.get("profile") or {}).get("name")) or "").lower(), str(a.get("guid") or "")),
+    )
+    if args.max_apps is not None:
+        ordered = ordered[: args.max_apps]
+    return ordered, missing
+
+
+def _print_header(args: argparse.Namespace, prepared: Prepared, base_url: str, app_count: Optional[int]) -> None:
+    config = prepared.config
+    print(f"Veracode API Base : {base_url}")
+    if prepared.from_plan is not None:
+        print(f"Mode              : {config.mode} (from reviewed plan: {prepared.from_plan})")
+    else:
+        print(f"Mode              : {config.mode} (mitigation action: {config.mitigation_action})")
+        print(f"Applications      : {app_count}")
+        cpes = prepared.rules.cpe_prefixes
+        print(f"Red Hat CPEs      : {', '.join(cpes) if cpes else 'AUTO (SBOM + per-app detection + exact Red Hat PURLs)'}")
+        print(f"SBOM Detection    : {'enabled' if config.use_sbom else 'disabled (--no-sbom)'}")
+        bundled = "disabled (--redhat-jars-only)" if config.redhat_jars_only else "enabled on Red Hat apps (exact VEX matches only)"
+        print(f"Bundled JARs      : {bundled}")
+        print(f"Offline Evidence  : {args.offline}")
+
+
+def _print_summary(summary: Optional[RunSummary], triager: RedHatMavenScaTriager, missing: list[str]) -> None:
+    if summary is None:
+        return
+    paths = triager.written_paths
     print("\nRun Summary")
-    print(f"  Status               : {'COMPLETE' if summary.complete else 'INCOMPLETE'}")
+    status = summary.status if not missing or summary.status != "COMPLETE" else "INCOMPLETE"
+    print(f"  Status               : {status}" + (f" ({summary.detail})" if summary.detail else ""))
     print(f"  Apps Processed       : {summary.apps_processed}")
+    if missing:
+        print(f"  Apps Not Found       : {len(missing)}")
     print(f"  Total SCA Findings   : {summary.total_sca_findings}")
     print(f"  Evaluated Findings   : {summary.evaluated_findings}")
     print(f"  Red Hat JAR Findings : {summary.redhat_jar_findings}")
     print(f"  Matched Findings     : {summary.matched_findings}")
+    print(f"  Evidence Unavailable : {summary.evidence_unavailable}")
+    print(f"  Evaluation Errors    : {summary.evaluation_errors}")
     print(f"  Planned Actions      : {summary.planned_mutations}")
+    print(f"  POSTs Sent           : {summary.post_attempts}")
     print(f"  Applied Mutations    : {summary.applied_mutations}")
+    print(f"  Failed Mutations     : {summary.failed_mutations} ({summary.unknown_outcome_mutations} with unknown outcome)")
+    print(f"  Not Attempted        : {summary.not_attempted}")
     print(f"  Skipped Findings     : {summary.skipped_findings}")
-    print(f"  Failed Mutations     : {summary.failed_mutations}")
     print(f"  Context Failures     : {summary.context_failures}")
-    print(f"  Report CSV           : {output_csv}")
-    print(f"  Action Plan JSON     : {effective_plan}")
-    print(f"  Reconciliation CSV   : {recon_path}")
+    if summary.ledger_errors:
+        print("  Comment Ledger       : NOT UPDATED (see warning above)")
+    print(f"  Report CSV           : {paths.get('csv', '')}")
+    print(f"  Action Plan JSON     : {paths.get('plan', '')}")
+    print(f"  Reconciliation CSV   : {paths.get('recon', '')}")
 
-    return 0 if summary.complete else 1
+
+def _make_triager(
+    args: argparse.Namespace, prepared: Prepared, client: VeracodeClient
+) -> RedHatMavenScaTriager:
+    cache = DiskJsonCache(prepared.cache_dir, ttl_seconds=args.cache_ttl)
+    resolver = EvidenceResolver(
+        rules=prepared.rules,
+        cache=cache,
+        offline=args.offline,
+        ca_cert=args.ca_cert,
+        use_legacy_vex=not args.no_legacy_vex,
+    )
+    try:
+        triager = RedHatMavenScaTriager(client, resolver, prepared.config)
+    except LedgerError as exc:
+        raise UsageError(f"{exc}; fix or delete the file (comment mode relies on it to avoid duplicate comments)") from exc
+    if prepared.config.mode == "comment":
+        print(f"Comment Ledger    : {prepared.config.ledger_path} ({len(triager.ledger)} entries)")
+    return triager
+
+
+def _plan_filters_from_args(args: argparse.Namespace, prepared: Prepared) -> dict[str, Any]:
+    filters: dict[str, Any] = {"app_guid_filter": args.app_guid, "app_guids_filter": None, "app_names_filter": None}
+    if args.app_name:
+        filters["app_names_filter"] = frozenset(n.lower() for n in args.app_name)
+    elif args.apps_file:
+        if prepared.file_guids:
+            filters["app_guids_filter"] = frozenset(g.lower() for g in prepared.file_guids)
+        if prepared.file_names:
+            filters["app_names_filter"] = frozenset(n.lower() for n in prepared.file_names)
+    return filters
+
+
+def _execute(
+    args: argparse.Namespace, prepared: Prepared, client: VeracodeClient, base_url: str, triager: RedHatMavenScaTriager
+) -> Optional[tuple[RunSummary, list[str]]]:
+    if prepared.from_plan is not None:
+        _print_header(args, prepared, base_url, None)
+        summary, _, _ = triager.run_from_plan(
+            input_plan_path=prepared.from_plan,
+            output_csv=prepared.output_csv,
+            plan_json=prepared.plan_json,
+            recon_csv=prepared.recon_csv,
+            **_plan_filters_from_args(args, prepared),
+        )
+        return summary, []
+    try:
+        applications, missing = select_applications(client, args, prepared)
+    except VeracodeApiError as exc:
+        print(f"Failed to list applications: {exc}", file=sys.stderr)
+        return None
+    if missing:
+        print(f"Warning: requested application(s) not found: {', '.join(missing)}", file=sys.stderr)
+    _print_header(args, prepared, base_url, len(applications))
+    summary, _, _ = triager.run(
+        applications=applications,
+        output_csv=prepared.output_csv,
+        plan_json=prepared.plan_json,
+        recon_csv=prepared.recon_csv,
+    )
+    return summary, missing
+
+
+def _run(args: argparse.Namespace, prepared: Prepared) -> int:
+    try:
+        client, base_url = _connect(args)
+    except VeracodeAuthError as exc:
+        print(f"Authentication error: {exc}", file=sys.stderr)
+        return 1
+    except VeracodeRegionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    triager = _make_triager(args, prepared, client)
+    failed_identity = _check_identity(client, base_url)
+    if failed_identity is not None:
+        return failed_identity
+    try:
+        result = _execute(args, prepared, client, base_url, triager)
+    except VeracodeAuthError as exc:
+        print(f"Fatal authentication/permission error: {exc}", file=sys.stderr)
+        _print_summary(triager.last_summary, triager, [])
+        return 1
+    except (KeyboardInterrupt, RunInterrupted):
+        print("Interrupted by user; partial outputs written." if triager.last_summary else "Interrupted by user.",
+              file=sys.stderr)
+        _print_summary(triager.last_summary, triager, [])
+        return 130
+    except Exception as exc:
+        print(f"Fatal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _print_summary(triager.last_summary, triager, [])
+        return 1
+    if result is None:
+        return 1
+    summary, missing = result
+    _print_summary(summary, triager, missing)
+    return 0 if summary.complete and not missing else 1
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    _configure_streams()
+    args = build_parser().parse_args(argv)
+    try:
+        prepared = prepare(args)
+        return _run(args, prepared)
+    except UsageError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Interrupted by user.", file=sys.stderr)
+        return 130
