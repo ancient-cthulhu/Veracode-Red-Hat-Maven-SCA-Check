@@ -1,2 +1,6 @@
-requests>=2.31.0
-veracode-api-signing>=24.0.0
+requests>=2.32.4
+urllib3>=2.5.0
+idna>=3.7
+charset-normalizer>=3.3.2
+certifi>=2024.7.4
+veracode-api-signing>=24.11.0

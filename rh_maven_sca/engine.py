@@ -1,26 +1,75 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import datetime as dt
 import json
 import os
+import re
+import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .evidence import EvidenceDecision, EvidenceResolver
 from .parser import (
     ParsedArtifact,
     detect_app_redhat_products,
+    is_redhat_version,
     parse_maven_artifact,
 )
-from .veracode_client import VeracodeApiError, VeracodeAuthError, VeracodeClient
+from .veracode_client import (
+    RunInterrupted,
+    VeracodeApiError,
+    VeracodeAuthError,
+    VeracodeClient,
+    VeracodeWriteUnknownError,
+)
 
 COMMENT_MARKER = "[RH-VEX-AUTO]"
 MAX_COMMENT_LENGTH = 1800
+EVIDENCE_UNAVAILABLE = "EVIDENCE_UNAVAILABLE"
+EVALUATION_ERROR = "EVALUATION_ERROR"
+ALWAYS_REPORTED = frozenset({EVIDENCE_UNAVAILABLE, EVALUATION_ERROR})
+MAX_CONSECUTIVE_POST_FAILURES = 5
+POLL_SECONDS = 0.5
+FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
+HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED"})
+RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
+RE_HISTORY_TS = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
+    re.IGNORECASE,
+)
+PROPOSAL_CODES = frozenset({"BYENV", "BYDESIGN", "FP", "ACCEPTRISK", "LEGAL", "COMMERCIAL", "EXPERIMENTAL", "INTERNAL"})
+NON_PROPOSAL_ACTIONS = frozenset({"COMMENT", "APPROVE", "REJECT", "ACCEPTED", "APPROVED", "REJECTED"})
+REASON_LABELS = {
+    "potentialfalsepositive": "FP",
+    "falsepositive": "FP",
+    "mitigatebyenvironment": "BYENV",
+    "mitigatedbyenvironment": "BYENV",
+    "mitigatebydesign": "BYDESIGN",
+    "mitigatedbydesign": "BYDESIGN",
+    "accepttherisk": "ACCEPTRISK",
+    "acceptrisk": "ACCEPTRISK",
+    "mitigateasapprovedbylegal": "LEGAL",
+    "approvedbylegal": "LEGAL",
+    "mitigateascommerciallylicensed": "COMMERCIAL",
+    "commerciallylicensed": "COMMERCIAL",
+    "mitigateasexperimental": "EXPERIMENTAL",
+    "mitigateasinternaluse": "INTERNAL",
+    "internaluse": "INTERNAL",
+}
+PLAN_BOOL_FILTERS = (
+    "include_sandbox",
+    "include_closed",
+    "violates_policy_only",
+    "require_quarkus_app",
+    "redhat_jars_only",
+    "use_sbom",
+)
 
 SEVERITY_LABEL: dict[int, str] = {
     5: "Very High",
@@ -84,6 +133,18 @@ RECON_FIELDNAMES: list[str] = [
 ]
 
 
+class LedgerError(ValueError):
+    pass
+
+
+class PlanError(ValueError):
+    pass
+
+
+class OutputPathError(ValueError):
+    pass
+
+
 @dataclass
 class RunConfig:
     mode: str = "dry-run"
@@ -113,6 +174,8 @@ class ExistingAnnotationState:
     reason: str = ""
     latest_comment: str = ""
     has_auto_comment: bool = False
+    own_proposal: bool = False
+    proposal_reason: str = ""
 
 
 @dataclass
@@ -178,12 +241,59 @@ class RunSummary:
     evaluated_findings: int = 0
     redhat_jar_findings: int = 0
     matched_findings: int = 0
+    evidence_unavailable: int = 0
+    evaluation_errors: int = 0
     planned_mutations: int = 0
+    post_attempts: int = 0
     applied_mutations: int = 0
     skipped_findings: int = 0
     failed_mutations: int = 0
+    unknown_outcome_mutations: int = 0
+    not_attempted: int = 0
     context_failures: int = 0
+    ledger_errors: int = 0
+    status: str = "COMPLETE"
+    detail: str = ""
     complete: bool = True
+
+
+@dataclass
+class OutputPaths:
+    csv: Path
+    plan: Path
+    recon: Path
+
+
+@dataclass
+class _AppContext:
+    app_guid: str
+    app_name: str
+    detected_label: str
+    detected_cpes: tuple[str, ...]
+    quarkus_detected: bool
+    evaluate_bundled: bool
+    annotations: dict[tuple[str, str], ExistingAnnotationState]
+    annotations_failed: bool
+    policy_keys: set[tuple[str, str]]
+
+
+@dataclass
+class _ContextTally:
+    evaluated: int = 0
+    redhat: int = 0
+    matched: int = 0
+    unavailable: int = 0
+    errors: int = 0
+
+
+@dataclass
+class _RunState:
+    rows: list[EvaluatedFindingRow] = field(default_factory=list)
+    recon: list[ReconciliationRow] = field(default_factory=list)
+    total_sca: int = 0
+    pending_apps: dict[str, dict[str, Any]] = field(default_factory=dict)
+    status: str = "COMPLETE"
+    detail: str = ""
 
 
 class CommentLedger:
@@ -191,13 +301,19 @@ class CommentLedger:
         self.path = path
         self._lock = threading.Lock()
         self._keys: set[str] = set()
-        if self.path and self.path.is_file():
+        self.write_error = ""
+        if self.path is not None and self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    self._keys = {str(x) for x in raw}
-            except (OSError, json.JSONDecodeError):
-                self._keys = set()
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise LedgerError(f"comment ledger {self.path} is unreadable: {exc}") from exc
+            if not isinstance(raw, list):
+                raise LedgerError(f"comment ledger {self.path} is not a JSON list")
+            self._keys = {str(x) for x in raw}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._keys)
 
     @staticmethod
     def _encode(app_guid: str, component_id: str, cve_name: str) -> str:
@@ -211,44 +327,184 @@ class CommentLedger:
         with self._lock:
             self._keys.add(self._encode(app_guid, component_id, cve_name))
             snapshot = sorted(self._keys)
-        if self.path is not None:
-            atomic_write_json(self.path, snapshot)
+            if self.path is None:
+                return
+            try:
+                atomic_write_json(self.path, snapshot)
+            except OSError as exc:
+                if not self.write_error:
+                    print(
+                        f"Warning: could not update the comment ledger {self.path}: {exc}. "
+                        "Comments posted from now on may be posted again by the next run.",
+                        file=sys.stderr,
+                    )
+                self.write_error = str(exc)
+
+
+def _as_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if raw:
+        return [raw]
+    return []
 
 
 def _extract_component_paths(details: dict[str, Any]) -> list[str]:
-    raw_paths = details.get("component_path(s)") or details.get("component_paths") or []
+    raw_paths: list[Any] = []
+    for key in ("component_path", "component_path(s)", "component_paths"):
+        raw_paths = _as_list(details.get(key))
+        if raw_paths:
+            break
     paths: list[str] = []
-    if isinstance(raw_paths, list):
-        for item in raw_paths:
-            if isinstance(item, dict) and item.get("path"):
-                paths.append(str(item["path"]))
-            elif isinstance(item, str):
-                paths.append(item)
+    for item in raw_paths:
+        if isinstance(item, dict) and item.get("path"):
+            paths.append(str(item["path"]))
+        elif isinstance(item, str) and item:
+            paths.append(item)
     return paths
+
+
+def _unversioned_redhat_filename(details: dict[str, Any]) -> str:
+    filename = os.path.basename(str(details.get("component_filename") or "").replace("\\", "/")).strip()
+    version = str(details.get("version") or "").strip()
+    if not filename.lower().endswith(".jar") or not version or not is_redhat_version(version):
+        return ""
+    if parse_maven_artifact(filename) is not None:
+        return ""
+    return f"{filename[:-4]}-{version}.jar"
+
+
+def _parse_unversioned_redhat(
+    details: dict[str, Any], paths: list[str], group_overrides: Optional[dict[str, str]]
+) -> Optional[ParsedArtifact]:
+    synthetic = _unversioned_redhat_filename(details)
+    if not synthetic:
+        return None
+    parsed = parse_maven_artifact(synthetic, paths, group_overrides)
+    if parsed is None or not parsed.is_redhat_build or parsed.real_version != str(details.get("version") or "").strip():
+        return None
+    raw = os.path.basename(str(details.get("component_filename") or "").replace("\\", "/")).strip()
+    return dataclasses.replace(parsed, raw_filename=raw)
+
+
+def _detection_view(finding: dict[str, Any]) -> dict[str, Any]:
+    details = finding.get("finding_details")
+    if not isinstance(details, dict):
+        return finding
+    synthetic = _unversioned_redhat_filename(details)
+    if not synthetic:
+        return finding
+    return dict(finding, finding_details=dict(details, component_filename=synthetic))
+
+
+def _finding_key(finding: dict[str, Any]) -> tuple[str, str]:
+    details = finding.get("finding_details") or {}
+    cve_obj = details.get("cve") or {}
+    return (
+        str(details.get("component_id") or "").strip(),
+        str(cve_obj.get("name") or "").strip().upper(),
+    )
+
+
+def _sca_scan_mode(details: dict[str, Any]) -> str:
+    metadata = details.get("metadata")
+    if isinstance(metadata, str) and metadata.strip().startswith("{"):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            pass
+    if isinstance(metadata, dict):
+        return str(metadata.get("sca_scan_mode") or "").strip().upper()
+    text = str(metadata or "").upper()
+    if "AGENT" in text and "UPLOAD" not in text:
+        return "AGENT"
+    return "UPLOAD" if "UPLOAD" in text else ""
 
 
 def _is_agent_sca_finding(details: dict[str, Any]) -> bool:
     if not details.get("component_id"):
         return True
-    metadata = str(details.get("metadata") or "").upper()
-    return "AGENT" in metadata and "UPLOAD" not in metadata
+    return _sca_scan_mode(details) == "AGENT"
 
 
 def _safe_severity(details: dict[str, Any]) -> int:
     raw = details.get("severity")
     if raw is None:
         raw = (details.get("cve") or {}).get("severity")
+    if raw is None:
+        return 0
     try:
         return int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def _finding_has_auto_comment(finding: dict[str, Any]) -> bool:
-    annotations = finding.get("annotations") or []
-    if not isinstance(annotations, list):
+def _history_timestamp(entry: dict[str, Any]) -> Optional[float]:
+    raw = entry.get("annotation_ts")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    text = str(raw).strip()
+    if RE_EPOCH.match(text):
+        value = float(text)
+        return value / 1000.0 if value >= 1e11 else value
+    match = RE_HISTORY_TS.match(text)
+    if not match:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    try:
+        stamp = dt.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second or 0),
+                            tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    offset = 0
+    if zone and zone.upper() != "Z":
+        digits = zone[1:].replace(":", "")
+        offset = (int(digits[:2]) * 60 + int(digits[2:])) * 60 * (-1 if zone[0] == "-" else 1)
+    return stamp.timestamp() - offset + (float("0." + fraction) if fraction else 0.0)
+
+
+def _history_entries(history: Any) -> list[dict[str, Any]]:
+    return [h for h in history if isinstance(h, dict)] if isinstance(history, list) else []
+
+
+def _is_proposal_entry(entry: dict[str, Any]) -> bool:
+    action = str(entry.get("annotation_action") or "").strip().upper()
+    status = str(entry.get("annotation_status") or "").strip().upper()
+    if action in NON_PROPOSAL_ACTIONS:
         return False
-    return any(COMMENT_MARKER in str(ann.get("comment") or "") for ann in annotations if isinstance(ann, dict))
+    return status == "PROPOSED" or (not status and action in PROPOSAL_CODES)
+
+
+def _latest_proposals(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    proposals = [h for h in history if _is_proposal_entry(h)]
+    stamps = [_history_timestamp(h) for h in proposals]
+    if not proposals or any(s is None for s in stamps):
+        return proposals
+    newest = max(s for s in stamps if s is not None)
+    return [p for p, s in zip(proposals, stamps) if s == newest]
+
+
+def _reason_code(text: Any) -> str:
+    raw = str(text or "").strip().upper()
+    if raw in PROPOSAL_CODES:
+        return raw
+    return REASON_LABELS.get(re.sub(r"[^a-z]", "", raw.lower()), "")
+
+
+def _entry_reason(entry: dict[str, Any]) -> str:
+    return _reason_code(entry.get("annotation_reason")) or _reason_code(entry.get("annotation_action"))
+
+
+def _proposal_state(history: list[dict[str, Any]]) -> tuple[bool, str]:
+    latest = _latest_proposals(history)
+    if not latest:
+        return False, ""
+    own = all(COMMENT_MARKER in str(p.get("comment") or "") for p in latest)
+    reasons = {_entry_reason(p) for p in latest}
+    first = _entry_reason(latest[0])
+    if own and len(reasons) > 1:
+        return own, ""
+    return own, first
 
 
 def build_annotation_index(
@@ -262,6 +518,8 @@ def build_annotation_index(
     )
     for bucket_key, default_status in bucket_priority:
         for item in annotations_payload.get(bucket_key) or []:
+            if not isinstance(item, dict):
+                continue
             comp = item.get("component") or {}
             vuln = item.get("vulnerability") or {}
             comp_id = str(comp.get("id") or "").strip()
@@ -271,9 +529,10 @@ def build_annotation_index(
             status = str(item.get("annotation_status") or default_status).upper()
             reason = str(item.get("annotation_reason") or "")
             latest_comment = str(item.get("latest_comment") or "")
-            history = item.get("history") or []
+            history = _history_entries(item.get("history"))
             comments = [latest_comment] + [str(h.get("comment") or "") for h in history]
             has_marker = any(COMMENT_MARKER in c for c in comments)
+            own_proposal, proposal_reason = _proposal_state(history)
             existing = index.get((comp_id, cve_name))
             if existing is not None:
                 has_marker = has_marker or existing.has_auto_comment
@@ -282,8 +541,24 @@ def build_annotation_index(
                 reason=reason,
                 latest_comment=latest_comment,
                 has_auto_comment=has_marker,
+                own_proposal=own_proposal,
+                proposal_reason=proposal_reason,
             )
     return index
+
+
+def _post_result_detail(step_action: str, resp: Any) -> str:
+    payload = resp if isinstance(resp, dict) else {}
+    text = f"{step_action}:state_changed={payload.get('state_changed')}"
+    items = payload.get("annotations")
+    statuses = sorted({
+        str(a.get("annotation_status")).strip().upper()
+        for a in (items if isinstance(items, list) else [])
+        if isinstance(a, dict) and a.get("annotation_status")
+    })
+    if statuses:
+        text += ",status=" + "/".join(statuses)
+    return text
 
 
 def build_evidence_comment(
@@ -304,6 +579,10 @@ def build_evidence_comment(
     )
     parts.append(decision.reason_summary.rstrip(".") + ".")
     refs: list[str] = []
+    if decision.evidence_source:
+        refs.append(f"Source={decision.evidence_source}")
+    if decision.confidence:
+        refs.append(f"Confidence={decision.confidence}")
     if decision.vex_cpe:
         refs.append(f"CPE={decision.vex_cpe}")
     if decision.vex_justification:
@@ -330,6 +609,18 @@ def build_evidence_comment(
     return text
 
 
+def current_annotation_state(existing: ExistingAnnotationState, finding_resolution_status: str) -> str:
+    status = existing.status.upper()
+    res_status = finding_resolution_status.upper()
+    if status == "REJECTED" or (not status and res_status == "REJECTED"):
+        return "REJECTED"
+    if status in ("ACCEPTED", "APPROVED") or res_status == "APPROVED":
+        return "ACCEPTED"
+    if status == "PROPOSED" or res_status == "PROPOSED":
+        return "PROPOSED"
+    return ""
+
+
 def plan_action_for_finding(
     mode: str,
     mitigation_action: str,
@@ -347,42 +638,39 @@ def plan_action_for_finding(
     if require_quarkus_app and not quarkus_app_detected:
         return "NONE", "NO_QUARKUS_ARTIFACT_IN_APP"
 
-    res_status = finding_resolution_status.upper()
-    already_accepted = existing.status == "ACCEPTED" or res_status == "APPROVED"
-    already_proposed = existing.status == "PROPOSED" or res_status == "PROPOSED"
-    already_commented = existing.has_auto_comment or commented_in_ledger
+    state = current_annotation_state(existing, finding_resolution_status)
+    if state == "REJECTED":
+        return "NONE", "REJECTED_BY_APPROVER"
 
-    if mode == "dry-run":
-        if already_accepted and not force:
+    if mode in ("dry-run", "propose"):
+        if state == "ACCEPTED" and not force:
             return "NONE", "ALREADY_ACCEPTED"
-        return f"WOULD_{mitigation_action}", ""
+        if state == "PROPOSED" and not force:
+            return "NONE", "ALREADY_PROPOSED"
+        if mode == "dry-run":
+            return f"WOULD_{mitigation_action}", ""
+        return mitigation_action, ""
 
     if mode == "comment":
-        if already_accepted and not force:
+        if state == "ACCEPTED" and not force:
             return "NONE", "ALREADY_ACCEPTED"
-        if already_commented and not force:
+        if (existing.has_auto_comment or commented_in_ledger) and not force:
             return "NONE", "ALREADY_COMMENTED"
         return "COMMENT", ""
 
-    if mode == "propose":
-        if already_accepted and not force:
+    if mode in ("approve", "propose-and-approve"):
+        if state == "ACCEPTED":
             return "NONE", "ALREADY_ACCEPTED"
-        if already_proposed and not force:
-            return "NONE", "ALREADY_PROPOSED"
-        return mitigation_action, ""
-
-    if mode == "approve":
-        if already_accepted and not force:
-            return "NONE", "ALREADY_ACCEPTED"
-        if not already_proposed and not force:
-            return "NONE", "NOT_PROPOSED"
-        return "APPROVE", ""
-
-    if mode == "propose-and-approve":
-        if already_accepted and not force:
-            return "NONE", "ALREADY_ACCEPTED"
-        if already_proposed:
+        if state == "PROPOSED":
+            if existing.status.upper() != "PROPOSED" or not existing.own_proposal:
+                return "NONE", "PROPOSED_BY_OTHER"
+            if existing.proposal_reason != mitigation_action.upper():
+                return "NONE", "PROPOSED_REASON_MISMATCH"
+            if _reason_code(existing.reason) not in ("", mitigation_action.upper()):
+                return "NONE", "PROPOSED_REASON_MISMATCH"
             return "APPROVE", ""
+        if mode == "approve":
+            return "NONE", "NOT_PROPOSED"
         return f"{mitigation_action}+APPROVE", ""
 
     return "NONE", f"UNSUPPORTED_MODE_{mode}"
@@ -418,7 +706,7 @@ def atomic_write_csv(
                     {k: neutralize_csv_cell(row.get(k, ""), raw_cells=raw_cells) for k in fieldnames}
                 )
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
@@ -435,13 +723,160 @@ def atomic_write_json(path: Path, payload: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
         raise
+
+
+def default_plan_path(output_csv: Path) -> Path:
+    return output_csv.with_name(f"{output_csv.stem}_plan.json")
+
+
+def default_recon_path(output_csv: Path) -> Path:
+    return output_csv.with_name(f"{output_csv.stem}_reconciliation.csv")
+
+
+def executed_plan_path(output_csv: Path, mode: str) -> Path:
+    return output_csv.with_name(f"{output_csv.stem}_{mode}_executed_plan.json")
+
+
+def timestamped_sibling(path: Path) -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.stem}.{stamp}{path.suffix}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem}.{stamp}-{counter}{path.suffix}")
+        counter += 1
+    return candidate
+
+
+def output_is_locked(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        return True
+    os.close(fd)
+    return False
+
+
+def preflight_output(path: Path) -> tuple[Path, str]:
+    if path.is_dir():
+        raise OutputPathError(f"output path is a directory: {path}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".write-probe.", dir=str(path.parent))
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as exc:
+        raise OutputPathError(f"cannot write to {path.parent}: {exc}") from exc
+    if output_is_locked(path):
+        alternative = timestamped_sibling(path)
+        return alternative, (
+            f"{path} is open in another program (Excel?) or read-only; close it. "
+            f"This run writes {alternative.name} instead."
+        )
+    return path, ""
+
+
+def plan_filters(config: RunConfig) -> dict[str, Any]:
+    filters: dict[str, Any] = {name: bool(getattr(config, name)) for name in PLAN_BOOL_FILTERS}
+    filters["severity_gte"] = config.severity_gte
+    filters["cve_filter"] = sorted(config.cve_filter)
+    return filters
+
+
+def _validate_plan_filters(filters: Any, path: Path) -> None:
+    if not isinstance(filters, dict):
+        raise PlanError(f"filters in {path} must be an object")
+    for name in PLAN_BOOL_FILTERS:
+        if name in filters and not isinstance(filters[name], bool):
+            raise PlanError(f"filters.{name} in {path} must be true or false")
+    severity = filters.get("severity_gte")
+    if severity is not None and (isinstance(severity, bool) or not isinstance(severity, int) or not 0 <= severity <= 5):
+        raise PlanError(f"filters.severity_gte in {path} must be null or 0-5")
+    cves = filters.get("cve_filter", [])
+    if not isinstance(cves, list) or not all(isinstance(c, str) for c in cves):
+        raise PlanError(f"filters.cve_filter in {path} must be a list of CVE IDs")
+
+
+def load_plan(path: Path) -> dict[str, Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
+        raise PlanError(f"invalid plan structure in {path}: expected an object with an 'actions' list")
+    for index, item in enumerate(raw["actions"]):
+        if not isinstance(item, dict):
+            raise PlanError(f"actions[{index}] in {path} is not an object")
+        if "skip" in item and not isinstance(item["skip"], bool):
+            raise PlanError(f"actions[{index}].skip in {path} must be true or false, got {item['skip']!r}")
+    action = raw.get("mitigation_action")
+    if action is not None and not isinstance(action, str):
+        raise PlanError(f"mitigation_action in {path} must be a string")
+    if raw.get("filters") is not None:
+        _validate_plan_filters(raw["filters"], path)
+    return raw
+
+
+def check_plan_compatible(plan: dict[str, Any], config: RunConfig) -> None:
+    plan_action = str(plan.get("mitigation_action") or "").strip().upper()
+    if plan_action and plan_action != config.mitigation_action.upper():
+        raise PlanError(
+            f"the plan was made with --mitigation-action {plan_action} but this run uses "
+            f"--mitigation-action {config.mitigation_action}; pass --mitigation-action {plan_action} or make a new plan"
+        )
+
+
+def _plan_item_executable(item: dict[str, Any]) -> bool:
+    planned = str(item.get("planned_action") or "").strip().upper()
+    return (
+        planned not in ("", "NONE")
+        and not str(item.get("skip_reason") or "").strip()
+        and item.get("skip") is not True
+    )
+
+
+def _plan_item_skip_reason(item: dict[str, Any]) -> str:
+    if item.get("skip") is True:
+        return "SKIPPED_IN_PLAN"
+    return str(item.get("skip_reason") or "").strip() or "NOT_PLANNED"
+
+
+def _row_sort_key(row: EvaluatedFindingRow) -> tuple[str, str, str, str, str]:
+    return (row.app_name.lower(), row.app_guid.lower(), row.context_name, row.component_id, row.cve_name)
+
+
+def _recon_sort_key(row: ReconciliationRow) -> tuple[str, str, str]:
+    return (row.app_name.lower(), row.app_guid.lower(), row.context_name)
+
+
+def _app_identity(app: dict[str, Any]) -> tuple[str, str]:
+    app_guid = str(app.get("guid") or "")
+    return app_guid, str(((app.get("profile") or {}).get("name")) or app_guid)
+
+
+def _recon_row(app_name: str, app_guid: str, context: str, status: str, detail: str) -> ReconciliationRow:
+    return ReconciliationRow(
+        app_name=app_name,
+        app_guid=app_guid,
+        context_name=context,
+        detected_rh_products="",
+        expected_findings=0,
+        retrieved_findings=0,
+        evaluated_findings=0,
+        redhat_jar_findings=0,
+        matched_findings=0,
+        status=status,
+        detail=detail,
+    )
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
 
 
 def row_to_csv_dict(row: EvaluatedFindingRow) -> dict[str, Any]:
@@ -500,6 +935,101 @@ def recon_to_csv_dict(row: ReconciliationRow) -> dict[str, Any]:
     }
 
 
+def row_to_plan_action(row: EvaluatedFindingRow) -> dict[str, Any]:
+    return {
+        "app_name": row.app_name,
+        "app_guid": row.app_guid,
+        "context": row.context_name,
+        "detected_rh_products": row.detected_rh_products,
+        "artifact_type": row.artifact_type,
+        "component_id": row.component_id,
+        "component_filename": row.component_filename,
+        "resolved_maven_gav": row.resolved_maven_gav,
+        "cve_name": row.cve_name,
+        "severity_num": row.severity_num,
+        "severity_label": row.severity_label,
+        "violates_policy": row.violates_policy,
+        "finding_status": row.finding_status,
+        "finding_resolution": row.finding_resolution,
+        "veracode_version": row.veracode_version,
+        "real_artifact_version": row.real_artifact_version,
+        "upstream_version": row.upstream_version,
+        "classification": row.classification,
+        "confidence": row.confidence,
+        "matched": row.matched,
+        "existing_annotation_status": row.existing_annotation_status,
+        "planned_action": row.planned_action,
+        "skip_reason": row.skip_reason,
+        "skip": False,
+        "execution_status": row.execution_status,
+        "execution_detail": row.execution_detail,
+        "comment": row.comment_text,
+        "evidence": {
+            "vex_status": row.vex_status,
+            "vex_justification": row.vex_justification,
+            "vex_cpe": row.vex_cpe,
+            "vex_url": row.vex_url,
+            "rhsa_url": row.rhsa_url,
+            "rh_fixed_version": row.rh_fixed_version,
+            "osv_vuln_id": row.osv_vuln_id,
+            "osv_fixed_version": row.osv_fixed_version,
+            "override_id": row.override_id,
+        },
+    }
+
+
+def _text(item: dict[str, Any], key: str, default: str = "") -> str:
+    value = item.get(key)
+    return default if value is None else str(value)
+
+
+def _row_from_plan_item(item: dict[str, Any], skip_reason: str, execution_status: str, detail: str) -> EvaluatedFindingRow:
+    raw_evidence = item.get("evidence")
+    ev: dict[str, Any] = raw_evidence if isinstance(raw_evidence, dict) else {}
+    try:
+        severity = int(item.get("severity_num") or 0)
+    except (TypeError, ValueError):
+        severity = 0
+    return EvaluatedFindingRow(
+        app_name=_text(item, "app_name") or _text(item, "app_guid"),
+        app_guid=_text(item, "app_guid").strip(),
+        context_name=_text(item, "context", "POLICY"),
+        detected_rh_products=_text(item, "detected_rh_products"),
+        artifact_type=_text(item, "artifact_type"),
+        component_id=_text(item, "component_id").strip(),
+        component_filename=_text(item, "component_filename"),
+        resolved_maven_gav=_text(item, "resolved_maven_gav"),
+        cve_name=_text(item, "cve_name").strip().upper(),
+        severity_num=severity,
+        severity_label=_text(item, "severity_label"),
+        violates_policy=item.get("violates_policy") is True,
+        finding_status=_text(item, "finding_status"),
+        finding_resolution=_text(item, "finding_resolution"),
+        veracode_version=_text(item, "veracode_version"),
+        real_artifact_version=_text(item, "real_artifact_version"),
+        upstream_version=_text(item, "upstream_version"),
+        classification=_text(item, "classification"),
+        confidence=_text(item, "confidence"),
+        matched=item.get("matched") is True,
+        vex_status=_text(ev, "vex_status"),
+        vex_justification=_text(ev, "vex_justification"),
+        vex_cpe=_text(ev, "vex_cpe"),
+        vex_url=_text(ev, "vex_url"),
+        rhsa_url=_text(ev, "rhsa_url"),
+        rh_fixed_version=_text(ev, "rh_fixed_version"),
+        osv_vuln_id=_text(ev, "osv_vuln_id"),
+        osv_fixed_version=_text(ev, "osv_fixed_version"),
+        override_id=_text(ev, "override_id"),
+        existing_annotation_status=_text(item, "existing_annotation_status"),
+        existing_annotation_reason="",
+        planned_action="NONE",
+        skip_reason=skip_reason,
+        execution_status=execution_status,
+        execution_detail=detail,
+        comment_text="",
+    )
+
+
 class RedHatMavenScaTriager:
     def __init__(
         self,
@@ -510,81 +1040,70 @@ class RedHatMavenScaTriager:
         self.veracode = veracode_client
         self.evidence = evidence_resolver
         self.config = config
-        self.ledger = CommentLedger(config.ledger_path)
+        self.ledger = CommentLedger(config.ledger_path if config.mode == "comment" else None)
+        client_event = getattr(veracode_client, "stop_event", None)
+        self.stop_event: threading.Event = client_event if isinstance(client_event, threading.Event) else threading.Event()
+        self.last_summary: Optional[RunSummary] = None
+        self.written_paths: dict[str, Path] = {}
+        self._post_attempts = 0
 
-    def _process_application(
-        self,
-        app: dict[str, Any],
-    ) -> tuple[list[EvaluatedFindingRow], list[ReconciliationRow], int]:
-        app_guid = str(app["guid"])
-        app_name = str(((app.get("profile") or {}).get("name")) or app_guid)
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise RunInterrupted("Run interrupted")
+
+    def _list_contexts(
+        self, app_guid: str, app_name: str, recon_rows: list[ReconciliationRow]
+    ) -> list[tuple[Optional[str], str]]:
         contexts: list[tuple[Optional[str], str]] = [(None, "POLICY")]
-        recon_rows: list[ReconciliationRow] = []
-
-        if self.config.include_sandbox:
-            try:
-                sandboxes = self.veracode.list_sandboxes(app_guid, page_size=self.config.page_size)
-                for sb in sandboxes:
-                    sb_guid = sb.get("guid")
-                    sb_name = str(sb.get("name") or sb_guid)
-                    if sb_guid:
-                        contexts.append((str(sb_guid), f"SANDBOX:{sb_name}"))
-            except VeracodeAuthError:
-                raise
-            except VeracodeApiError as exc:
-                recon_rows.append(
-                    ReconciliationRow(
-                        app_name=app_name,
-                        app_guid=app_guid,
-                        context_name="SANDBOX_LIST",
-                        detected_rh_products="",
-                        expected_findings=0,
-                        retrieved_findings=0,
-                        evaluated_findings=0,
-                        redhat_jar_findings=0,
-                        matched_findings=0,
-                        status="FAILED",
-                        detail=str(exc),
-                    )
-                )
-
-        annotations_index: dict[tuple[str, str], ExistingAnnotationState] = {}
-        annotations_fetch_failed = False
+        if not self.config.include_sandbox:
+            return contexts
         try:
-            raw_annotations = self.veracode.get_sca_annotations(app_guid)
-            annotations_index = build_annotation_index(raw_annotations)
+            sandboxes = self.veracode.list_sandboxes(app_guid, page_size=self.config.page_size)
         except VeracodeAuthError:
             raise
         except VeracodeApiError as exc:
-            annotations_fetch_failed = True
-            recon_rows.append(
-                ReconciliationRow(
-                    app_name=app_name,
-                    app_guid=app_guid,
-                    context_name="SCA_ANNOTATIONS_FETCH",
-                    detected_rh_products="",
-                    expected_findings=0,
-                    retrieved_findings=0,
-                    evaluated_findings=0,
-                    redhat_jar_findings=0,
-                    matched_findings=0,
-                    status="FAILED",
-                    detail=str(exc),
-                )
-            )
+            recon_rows.append(_recon_row(app_name, app_guid, "SANDBOX_LIST", "FAILED", str(exc)))
+            return contexts
+        seen: set[str] = set()
+        for sb in sandboxes:
+            sb_guid = str(sb.get("guid") or "")
+            if sb_guid and sb_guid not in seen:
+                seen.add(sb_guid)
+                contexts.append((sb_guid, f"SANDBOX:{sb.get('name') or sb_guid}"))
+        return contexts
 
-        sbom_cyclonedx: Optional[dict[str, Any]] = None
-        if self.config.use_sbom and hasattr(self.veracode, "get_application_sbom_cyclonedx"):
-            try:
-                sbom_cyclonedx = self.veracode.get_application_sbom_cyclonedx(app_guid)
-            except VeracodeApiError:
-                sbom_cyclonedx = None
+    def _fetch_annotations(
+        self, app_guid: str, app_name: str, recon_rows: list[ReconciliationRow]
+    ) -> tuple[dict[tuple[str, str], ExistingAnnotationState], bool]:
+        try:
+            return build_annotation_index(self.veracode.get_sca_annotations(app_guid)), False
+        except VeracodeAuthError as exc:
+            if exc.status_code != 403:
+                raise
+            detail = str(exc)
+        except VeracodeApiError as exc:
+            detail = str(exc)
+        recon_rows.append(_recon_row(app_name, app_guid, "SCA_ANNOTATIONS_FETCH", "FAILED", detail))
+        return {}, True
 
-        context_findings: list[tuple[str, list[dict[str, Any]], int, bool]] = []
-        all_app_findings: list[dict[str, Any]] = []
-        total_sca = 0
+    def _fetch_sbom(self, app_guid: str) -> Optional[dict[str, Any]]:
+        if not self.config.use_sbom or not hasattr(self.veracode, "get_application_sbom_cyclonedx"):
+            return None
+        try:
+            return self.veracode.get_application_sbom_cyclonedx(app_guid)
+        except VeracodeApiError:
+            return None
 
+    def _fetch_context_findings(
+        self,
+        app_guid: str,
+        app_name: str,
+        contexts: list[tuple[Optional[str], str]],
+        recon_rows: list[ReconciliationRow],
+    ) -> list[tuple[str, list[dict[str, Any]], int, bool]]:
+        result: list[tuple[str, list[dict[str, Any]], int, bool]] = []
         for sb_guid, ctx_name in contexts:
+            self._check_stop()
             try:
                 findings, expected, saw_404 = self.veracode.list_sca_findings(
                     app_guid=app_guid,
@@ -595,343 +1114,569 @@ class RedHatMavenScaTriager:
             except VeracodeAuthError:
                 raise
             except VeracodeApiError as exc:
-                recon_rows.append(
-                    ReconciliationRow(
-                        app_name=app_name,
-                        app_guid=app_guid,
-                        context_name=ctx_name,
-                        detected_rh_products="",
-                        expected_findings=0,
-                        retrieved_findings=0,
-                        evaluated_findings=0,
-                        redhat_jar_findings=0,
-                        matched_findings=0,
-                        status="FAILED",
-                        detail=str(exc),
-                    )
-                )
+                recon_rows.append(_recon_row(app_name, app_guid, ctx_name, "FAILED", str(exc)))
                 continue
+            result.append((ctx_name, [f for f in findings if isinstance(f, dict)], expected, saw_404))
+        return result
 
-            total_sca += len(findings)
-            all_app_findings.extend(findings)
-            context_findings.append((ctx_name, findings, expected, saw_404))
-
-        detected_cpes, has_rh_artifacts, quarkus_detected = detect_app_redhat_products(
-            all_app_findings,
-            sbom_cyclonedx=sbom_cyclonedx,
-        )
-        detected_cpes_label = ", ".join(detected_cpes)
-        evaluate_bundled = (not self.config.redhat_jars_only) and (
-            has_rh_artifacts or bool(self.evidence.rules.cpe_prefixes)
-        )
-
-        evaluated_rows: list[EvaluatedFindingRow] = []
-
-        for ctx_name, findings, expected, saw_404 in context_findings:
-            evaluated_count = 0
-            rh_count = 0
-            matched_count = 0
-
-            for finding in findings:
-                details = finding.get("finding_details") or {}
-                if _is_agent_sca_finding(details):
-                    continue
-
-                fstatus = finding.get("finding_status") or {}
-                status_str = str(fstatus.get("status") or "").upper()
-                if not self.config.include_closed and status_str == "CLOSED":
-                    continue
-
-                violates_policy = bool(finding.get("violates_policy"))
-                if self.config.violates_policy_only and not violates_policy:
-                    continue
-
-                cve_obj = details.get("cve") or {}
-                cve_name = str(cve_obj.get("name") or "").strip().upper()
-                if not cve_name.startswith("CVE-"):
-                    continue
-                if self.config.cve_filter and cve_name not in self.config.cve_filter:
-                    continue
-
-                component_filename = str(details.get("component_filename") or "")
-                component_paths = _extract_component_paths(details)
-                parsed = parse_maven_artifact(
-                    component_filename=component_filename,
-                    component_paths=component_paths,
-                    group_overrides=self.evidence.rules.maven_group_overrides,
-                )
-                if parsed is None:
-                    continue
-                if not parsed.is_redhat_build and not evaluate_bundled:
-                    continue
-
-                evaluated_count += 1
-                if parsed.is_redhat_build:
-                    rh_count += 1
-
-                component_id = str(details.get("component_id") or "").strip()
-                veracode_version = str(details.get("version") or "").strip()
-                resolution_str = str(fstatus.get("resolution") or "").upper()
-                resolution_status_str = str(fstatus.get("resolution_status") or "").upper()
-                sev_num = _safe_severity(details)
-                sev_label = SEVERITY_LABEL.get(sev_num, str(sev_num))
-
-                decision = self.evidence.evaluate(
-                    cve_name=cve_name,
-                    veracode_version=veracode_version,
-                    parsed=parsed,
-                    app_cpe_prefixes=detected_cpes,
-                )
-                if decision.matched:
-                    matched_count += 1
-
-                if not decision.matched and not self.config.include_non_matched:
-                    continue
-
-                existing = annotations_index.get(
-                    (component_id, cve_name),
-                    ExistingAnnotationState(),
-                )
-                if _finding_has_auto_comment(finding) and not existing.has_auto_comment:
-                    existing = ExistingAnnotationState(
-                        status=existing.status,
-                        reason=existing.reason,
-                        latest_comment=existing.latest_comment,
-                        has_auto_comment=True,
-                    )
-
-                if annotations_fetch_failed and self.config.mode != "dry-run" and not self.config.force:
-                    planned_action, skip_reason = "NONE", "ANNOTATIONS_FETCH_FAILED"
-                else:
-                    planned_action, skip_reason = plan_action_for_finding(
-                        mode=self.config.mode,
-                        mitigation_action=self.config.mitigation_action,
-                        decision=decision,
-                        existing=existing,
-                        finding_resolution_status=resolution_status_str,
-                        force=self.config.force,
-                        quarkus_app_detected=quarkus_detected,
-                        require_quarkus_app=self.config.require_quarkus_app,
-                        commented_in_ledger=self.ledger.has_commented(app_guid, component_id, cve_name),
-                    )
-                comment_text = (
-                    build_evidence_comment(
-                        parsed=parsed,
-                        veracode_version=veracode_version,
-                        cve_name=cve_name,
-                        decision=decision,
-                        prefix=self.config.comment_prefix,
-                    )
-                    if decision.matched
-                    else ""
-                )
-
-                evaluated_rows.append(
-                    EvaluatedFindingRow(
-                        app_name=app_name,
-                        app_guid=app_guid,
-                        context_name=ctx_name,
-                        detected_rh_products=detected_cpes_label,
-                        artifact_type="REDHAT_BUILD" if parsed.is_redhat_build else "BUNDLED_UPSTREAM",
-                        component_id=component_id,
-                        component_filename=parsed.raw_filename,
-                        resolved_maven_gav=decision.resolved_maven_gav,
-                        cve_name=cve_name,
-                        severity_num=sev_num,
-                        severity_label=sev_label,
-                        violates_policy=violates_policy,
-                        finding_status=status_str,
-                        finding_resolution=resolution_str,
-                        veracode_version=veracode_version,
-                        real_artifact_version=parsed.real_version,
-                        upstream_version=parsed.upstream_version,
-                        classification=decision.classification,
-                        confidence=decision.confidence,
-                        matched=decision.matched,
-                        vex_status=decision.vex_status,
-                        vex_justification=decision.vex_justification,
-                        vex_cpe=decision.vex_cpe,
-                        vex_url=decision.vex_url,
-                        rhsa_url=decision.rhsa_url,
-                        rh_fixed_version=decision.rh_fixed_version,
-                        osv_vuln_id=decision.osv_vuln_id,
-                        osv_fixed_version=decision.osv_fixed_version,
-                        override_id=decision.override_id,
-                        existing_annotation_status=existing.status,
-                        existing_annotation_reason=existing.reason,
-                        planned_action=planned_action,
-                        skip_reason=skip_reason,
-                        execution_status="DRY_RUN" if self.config.mode == "dry-run" else "PENDING",
-                        execution_detail="",
-                        comment_text=comment_text,
-                    )
-                )
-
-            if saw_404:
-                recon_status = "NO_SCAN"
-                recon_detail = "No SCA scan results in context (HTTP 404)"
-            elif expected != len(findings):
-                recon_status = "MISMATCH"
-                recon_detail = f"Expected {expected} findings, retrieved {len(findings)}"
-            else:
-                recon_status = "OK"
-                recon_detail = ""
-
-            recon_rows.append(
-                ReconciliationRow(
-                    app_name=app_name,
-                    app_guid=app_guid,
-                    context_name=ctx_name,
-                    detected_rh_products=detected_cpes_label,
-                    expected_findings=expected,
-                    retrieved_findings=len(findings),
-                    evaluated_findings=evaluated_count,
-                    redhat_jar_findings=rh_count,
-                    matched_findings=matched_count,
-                    status=recon_status,
-                    detail=recon_detail,
-                )
+    def _evaluate_decision(
+        self, cve_name: str, veracode_version: str, parsed: ParsedArtifact, cpes: tuple[str, ...]
+    ) -> EvidenceDecision:
+        try:
+            return self.evidence.evaluate(
+                cve_name=cve_name,
+                veracode_version=veracode_version,
+                parsed=parsed,
+                app_cpe_prefixes=cpes,
+            )
+        except RunInterrupted:
+            raise
+        except Exception as exc:
+            return EvidenceDecision(
+                matched=False,
+                classification=EVALUATION_ERROR,
+                confidence="NONE",
+                reason_summary=_describe(exc),
             )
 
-        return evaluated_rows, recon_rows, total_sca
+    def _plan_row(
+        self,
+        app_ctx: _AppContext,
+        ctx_name: str,
+        key: tuple[str, str],
+        decision: EvidenceDecision,
+        existing: ExistingAnnotationState,
+        resolution_status: str,
+    ) -> tuple[str, str]:
+        if decision.matched and app_ctx.annotations_failed and self.config.mode != "dry-run":
+            return "NONE", "ANNOTATIONS_FETCH_FAILED"
+        if decision.matched and ctx_name != "POLICY" and key not in app_ctx.policy_keys:
+            return "NONE", "SANDBOX_ONLY"
+        return plan_action_for_finding(
+            mode=self.config.mode,
+            mitigation_action=self.config.mitigation_action,
+            decision=decision,
+            existing=existing,
+            finding_resolution_status=resolution_status,
+            force=self.config.force,
+            quarkus_app_detected=app_ctx.quarkus_detected,
+            require_quarkus_app=self.config.require_quarkus_app,
+            commented_in_ledger=self.ledger.has_commented(app_ctx.app_guid, key[0], key[1]),
+        )
 
-    def _apply_mutations(self, rows: list[EvaluatedFindingRow]) -> tuple[int, int, int]:
+    def _scoped_finding(
+        self, app_ctx: _AppContext, finding: dict[str, Any]
+    ) -> Optional[tuple[dict[str, Any], dict[str, Any], str, ParsedArtifact]]:
+        details = finding.get("finding_details") or {}
+        if not isinstance(details, dict) or _is_agent_sca_finding(details):
+            return None
+        fstatus = finding.get("finding_status") or {}
+        if not self.config.include_closed and str(fstatus.get("status") or "").upper() == "CLOSED":
+            return None
+        if self.config.violates_policy_only and not finding.get("violates_policy"):
+            return None
+        cve_name = str((details.get("cve") or {}).get("name") or "").strip().upper()
+        if not cve_name.startswith("CVE-") or (self.config.cve_filter and cve_name not in self.config.cve_filter):
+            return None
+        paths = _extract_component_paths(details)
+        overrides = self.evidence.rules.maven_group_overrides
+        parsed = parse_maven_artifact(
+            component_filename=str(details.get("component_filename") or ""),
+            component_paths=paths,
+            group_overrides=overrides,
+        )
+        if parsed is None:
+            parsed = _parse_unversioned_redhat(details, paths, overrides)
+        if parsed is None or (not parsed.is_redhat_build and not app_ctx.evaluate_bundled):
+            return None
+        return details, fstatus, cve_name, parsed
+
+    def _evaluate_finding(
+        self, app_ctx: _AppContext, ctx_name: str, finding: dict[str, Any], tally: _ContextTally
+    ) -> Optional[EvaluatedFindingRow]:
+        scoped = self._scoped_finding(app_ctx, finding)
+        if scoped is None:
+            return None
+        details, fstatus, cve_name, parsed = scoped
+        status_str = str(fstatus.get("status") or "").upper()
+        violates_policy = bool(finding.get("violates_policy"))
+
+        tally.evaluated += 1
+        if parsed.is_redhat_build:
+            tally.redhat += 1
+        component_id = str(details.get("component_id") or "").strip()
+        veracode_version = str(details.get("version") or "").strip()
+        resolution_status = str(fstatus.get("resolution_status") or "").upper()
+        decision = self._evaluate_decision(cve_name, veracode_version, parsed, app_ctx.detected_cpes)
+        if decision.matched:
+            tally.matched += 1
+        if decision.classification == EVIDENCE_UNAVAILABLE:
+            tally.unavailable += 1
+        elif decision.classification == EVALUATION_ERROR:
+            tally.errors += 1
+        always_reported = decision.classification in ALWAYS_REPORTED
+        if not decision.matched and not self.config.include_non_matched and not always_reported:
+            return None
+
+        key = (component_id, cve_name)
+        existing = app_ctx.annotations.get(key, ExistingAnnotationState())
+        planned_action, skip_reason = self._plan_row(app_ctx, ctx_name, key, decision, existing, resolution_status)
+        sev_num = _safe_severity(details)
+        comment_text = ""
+        if decision.matched:
+            comment_text = build_evidence_comment(
+                parsed=parsed,
+                veracode_version=veracode_version,
+                cve_name=cve_name,
+                decision=decision,
+                prefix=self.config.comment_prefix,
+            )
+        return EvaluatedFindingRow(
+            app_name=app_ctx.app_name,
+            app_guid=app_ctx.app_guid,
+            context_name=ctx_name,
+            detected_rh_products=app_ctx.detected_label,
+            artifact_type="REDHAT_BUILD" if parsed.is_redhat_build else "BUNDLED_UPSTREAM",
+            component_id=component_id,
+            component_filename=parsed.raw_filename,
+            resolved_maven_gav=decision.resolved_maven_gav,
+            cve_name=cve_name,
+            severity_num=sev_num,
+            severity_label=SEVERITY_LABEL.get(sev_num, str(sev_num)),
+            violates_policy=violates_policy,
+            finding_status=status_str,
+            finding_resolution=str(fstatus.get("resolution") or "").upper(),
+            veracode_version=veracode_version,
+            real_artifact_version=parsed.real_version,
+            upstream_version=parsed.upstream_version,
+            classification=decision.classification,
+            confidence=decision.confidence,
+            matched=decision.matched,
+            vex_status=decision.vex_status,
+            vex_justification=decision.vex_justification,
+            vex_cpe=decision.vex_cpe,
+            vex_url=decision.vex_url,
+            rhsa_url=decision.rhsa_url,
+            rh_fixed_version=decision.rh_fixed_version,
+            osv_vuln_id=decision.osv_vuln_id,
+            osv_fixed_version=decision.osv_fixed_version,
+            override_id=decision.override_id,
+            existing_annotation_status=existing.status or current_annotation_state(existing, resolution_status),
+            existing_annotation_reason=existing.reason,
+            planned_action=planned_action,
+            skip_reason=skip_reason,
+            execution_status="DRY_RUN" if self.config.mode == "dry-run" else "PENDING",
+            execution_detail=decision.reason_summary if always_reported else "",
+            comment_text=comment_text,
+        )
+
+    @staticmethod
+    def _context_recon(
+        app_ctx: _AppContext,
+        ctx_name: str,
+        findings: list[dict[str, Any]],
+        expected: int,
+        saw_404: bool,
+        tally: _ContextTally,
+    ) -> ReconciliationRow:
+        if saw_404:
+            status, detail = "NO_SCAN", "No SCA scan results in context (HTTP 404)"
+        elif expected != len(findings):
+            status, detail = "MISMATCH", f"Expected {expected} findings, retrieved {len(findings)}"
+        else:
+            status, detail = "OK", ""
+        issues: list[str] = []
+        if tally.unavailable:
+            issues.append(f"{tally.unavailable} finding(s) with evidence unavailable")
+        if tally.errors:
+            issues.append(f"{tally.errors} finding(s) with evaluation errors")
+        if issues:
+            if status in HEALTHY_RECON:
+                status = "DEGRADED"
+            detail = "; ".join([d for d in [detail] + issues if d])
+        return ReconciliationRow(
+            app_name=app_ctx.app_name,
+            app_guid=app_ctx.app_guid,
+            context_name=ctx_name,
+            detected_rh_products=app_ctx.detected_label,
+            expected_findings=expected,
+            retrieved_findings=len(findings),
+            evaluated_findings=tally.evaluated,
+            redhat_jar_findings=tally.redhat,
+            matched_findings=tally.matched,
+            status=status,
+            detail=detail,
+        )
+
+    def _process_application(
+        self,
+        app: dict[str, Any],
+    ) -> tuple[list[EvaluatedFindingRow], list[ReconciliationRow], int]:
+        app_guid = str(app["guid"])
+        app_name = str(((app.get("profile") or {}).get("name")) or app_guid)
+        recon_rows: list[ReconciliationRow] = []
+        self._check_stop()
+        contexts = self._list_contexts(app_guid, app_name, recon_rows)
+        annotations, annotations_failed = self._fetch_annotations(app_guid, app_name, recon_rows)
+        sbom = self._fetch_sbom(app_guid)
+        context_findings = self._fetch_context_findings(app_guid, app_name, contexts, recon_rows)
+        all_findings = [f for _, items, _, _ in context_findings for f in items]
+        detected_cpes, has_rh_artifacts, quarkus_detected = detect_app_redhat_products(
+            [_detection_view(f) for f in all_findings], sbom_cyclonedx=sbom
+        )
+        app_ctx = _AppContext(
+            app_guid=app_guid,
+            app_name=app_name,
+            detected_label=", ".join(detected_cpes),
+            detected_cpes=tuple(detected_cpes),
+            quarkus_detected=quarkus_detected,
+            evaluate_bundled=(not self.config.redhat_jars_only)
+            and (has_rh_artifacts or bool(self.evidence.rules.cpe_prefixes)),
+            annotations=annotations,
+            annotations_failed=annotations_failed,
+            policy_keys={_finding_key(f) for ctx, items, _, _ in context_findings if ctx == "POLICY" for f in items},
+        )
+        rows: list[EvaluatedFindingRow] = []
+        for ctx_name, findings, expected, saw_404 in context_findings:
+            tally = _ContextTally()
+            for finding in findings:
+                self._check_stop()
+                row = self._evaluate_finding(app_ctx, ctx_name, finding, tally)
+                if row is not None:
+                    rows.append(row)
+            recon_rows.append(self._context_recon(app_ctx, ctx_name, findings, expected, saw_404, tally))
+        return rows, recon_rows, len(all_findings)
+
+    def _process_application_safe(
+        self,
+        app: dict[str, Any],
+    ) -> tuple[list[EvaluatedFindingRow], list[ReconciliationRow], int]:
+        try:
+            return self._process_application(app)
+        except (VeracodeAuthError, RunInterrupted):
+            raise
+        except Exception as exc:
+            app_guid, app_name = _app_identity(app)
+            return [], [_recon_row(app_name, app_guid, "APPLICATION", "FAILED", _describe(exc))], 0
+
+    def _fetch_all(
+        self, applications: list[dict[str, Any]], state: _RunState, sink: list[EvaluatedFindingRow]
+    ) -> None:
+        if not applications:
+            return
+        workers = max(1, min(self.config.max_workers, len(applications)))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures: dict[Future[tuple[list[EvaluatedFindingRow], list[ReconciliationRow], int]], dict[str, Any]] = {
+            pool.submit(self._process_application_safe, app): app for app in applications
+        }
+        pending = set(futures)
+        try:
+            while pending:
+                done, pending = wait(pending, timeout=POLL_SECONDS, return_when=FIRST_COMPLETED)
+                errors: list[BaseException] = []
+                for future in done:
+                    try:
+                        rows, recon, total = future.result()
+                    except BaseException as exc:
+                        errors.append(exc)
+                        continue
+                    sink.extend(rows)
+                    state.recon.extend(recon)
+                    state.total_sca += total
+                    state.pending_apps.pop(_app_identity(futures[future])[0], None)
+                if errors:
+                    raise errors[0]
+        except BaseException:
+            self.stop_event.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+
+    def _execute_row(self, row: EvaluatedFindingRow, steps: list[str]) -> tuple[int, bool]:
+        target = [{"component_id": row.component_id, "cve_name": row.cve_name}]
+        results: list[str] = []
+        attempts = 0
+        try:
+            for step_action in steps:
+                attempts += 1
+                self._post_attempts += 1
+                resp = self.veracode.create_sca_annotations(
+                    app_guid=row.app_guid,
+                    action=step_action,
+                    comment=row.comment_text,
+                    targets=target,
+                )
+                results.append(_post_result_detail(step_action, resp))
+                if step_action == "COMMENT":
+                    self.ledger.record_commented(row.app_guid, row.component_id, row.cve_name)
+        except VeracodeAuthError as exc:
+            row.execution_status = "FAILED"
+            row.execution_detail = "; ".join(results + [f"FAILED:{exc}"])
+            raise
+        except VeracodeWriteUnknownError as exc:
+            row.execution_status = "FAILED_UNKNOWN"
+            row.execution_detail = "; ".join(results + [f"UNKNOWN (may have been applied, check before re-running):{exc}"])
+            return attempts, False
+        except VeracodeApiError as exc:
+            row.execution_status = "FAILED"
+            row.execution_detail = "; ".join(results + [f"FAILED:{exc}"])
+            return attempts, False
+        except BaseException as exc:
+            interrupted = isinstance(exc, (KeyboardInterrupt, RunInterrupted))
+            row.execution_status = "INTERRUPTED" if interrupted else "FAILED_UNKNOWN"
+            row.execution_detail = "; ".join(results + [f"STOPPED during POST {attempts}, outcome unknown:{_describe(exc)}"])
+            raise
+        row.execution_status = "APPLIED"
+        row.execution_detail = "; ".join(results)
+        return attempts, True
+
+    def _apply_mutations(self, rows: list[EvaluatedFindingRow]) -> None:
         if self.config.mode == "dry-run":
             for row in rows:
                 row.execution_status = "DRY_RUN" if row.planned_action != "NONE" else "SKIPPED"
-            return 0, 0, 0
+                if row.planned_action == "NONE":
+                    row.execution_detail = row.execution_detail or row.skip_reason
+            return
 
-        applied = 0
-        failed = 0
-        skipped_by_cap = 0
-        mutated_keys: set[tuple[str, str, str]] = set()
-
+        attempted_keys: dict[tuple[str, str, str], bool] = {}
+        consecutive_failures = 0
+        stop_reason = ""
         for row in rows:
             if row.planned_action == "NONE":
                 row.execution_status = "SKIPPED"
-                row.execution_detail = row.skip_reason
+                row.execution_detail = row.execution_detail or row.skip_reason
                 continue
-
+            if stop_reason:
+                row.execution_status = "NOT_ATTEMPTED"
+                row.execution_detail = stop_reason
+                continue
             dedup_key = (row.app_guid, row.component_id, row.cve_name)
-            if dedup_key in mutated_keys:
-                row.execution_status = "DEDUP_ALREADY_APPLIED"
-                row.execution_detail = "Same (app, component_id, cve) already mutated in this run"
+            if dedup_key in attempted_keys:
+                if attempted_keys[dedup_key]:
+                    row.execution_status = "DEDUP_ALREADY_APPLIED"
+                    row.execution_detail = "Same (app, component_id, cve) already mutated in this run"
+                else:
+                    row.execution_status = "NOT_ATTEMPTED"
+                    row.execution_detail = "Same (app, component_id, cve) failed earlier in this run"
                 continue
-
-            if self.config.max_mutations is not None and applied >= self.config.max_mutations:
+            steps = row.planned_action.split("+")
+            if self.config.max_mutations is not None and self._post_attempts + len(steps) > self.config.max_mutations:
                 row.execution_status = "SKIPPED_MAX_MUTATIONS"
-                row.execution_detail = f"Reached --max-mutations={self.config.max_mutations}"
-                skipped_by_cap += 1
+                row.execution_detail = (
+                    f"Reached --max-mutations={self.config.max_mutations} "
+                    f"({self._post_attempts} POSTs sent, this row needs {len(steps)})"
+                )
                 continue
+            attempts, ok = self._execute_row(row, steps)
+            attempted_keys[dedup_key] = ok
+            if ok:
+                consecutive_failures = 0
+            else:
+                consecutive_failures = 1 if attempts > 1 else consecutive_failures + 1
+            if consecutive_failures >= MAX_CONSECUTIVE_POST_FAILURES:
+                stop_reason = f"Not attempted: stopped after {MAX_CONSECUTIVE_POST_FAILURES} consecutive failed POSTs"
 
-            steps = (
-                row.planned_action.split("+")
-                if "+" in row.planned_action
-                else [row.planned_action]
+    def _mark_stop(self, state: _RunState, exc: BaseException) -> None:
+        self.stop_event.set()
+        if isinstance(exc, (KeyboardInterrupt, RunInterrupted)):
+            state.status, state.detail = "INTERRUPTED", "run interrupted by user"
+        else:
+            state.status, state.detail = "ABORTED", _describe(exc)
+
+    def _summarize(self, state: _RunState, apps_processed: int) -> RunSummary:
+        rows, recon = state.rows, state.recon
+        summary = RunSummary(
+            apps_processed=apps_processed,
+            contexts_processed=len(recon),
+            total_sca_findings=state.total_sca,
+            evaluated_findings=sum(r.evaluated_findings for r in recon),
+            redhat_jar_findings=sum(r.redhat_jar_findings for r in recon),
+            matched_findings=sum(r.matched_findings for r in recon),
+            evidence_unavailable=sum(1 for r in rows if r.classification == EVIDENCE_UNAVAILABLE),
+            evaluation_errors=sum(1 for r in rows if r.classification == EVALUATION_ERROR),
+            planned_mutations=sum(1 for r in rows if r.planned_action != "NONE"),
+            post_attempts=self._post_attempts,
+            applied_mutations=sum(1 for r in rows if r.execution_status == "APPLIED"),
+            skipped_findings=sum(1 for r in rows if r.planned_action == "NONE"),
+            failed_mutations=sum(1 for r in rows if r.execution_status in FAILED_EXECUTION),
+            unknown_outcome_mutations=sum(1 for r in rows if r.execution_status in ("FAILED_UNKNOWN", "INTERRUPTED")),
+            not_attempted=sum(1 for r in rows if r.execution_status == "NOT_ATTEMPTED"),
+            context_failures=sum(1 for r in recon if r.status not in HEALTHY_RECON),
+            ledger_errors=1 if self.ledger.write_error else 0,
+        )
+        healthy = not (
+            summary.context_failures or summary.failed_mutations or summary.not_attempted or summary.ledger_errors
+        )
+        if state.status != "COMPLETE":
+            summary.status, summary.detail = state.status, state.detail
+        elif not healthy:
+            summary.status = "INCOMPLETE"
+        summary.complete = summary.status == "COMPLETE"
+        return summary
+
+    def _finish(self, state: _RunState, apps_processed: int, paths: OutputPaths) -> RunSummary:
+        for app_guid, app in state.pending_apps.items():
+            _, app_name = _app_identity(app)
+            status = state.status if state.status != "COMPLETE" else "NOT_PROCESSED"
+            state.recon.append(_recon_row(app_name, app_guid, "APPLICATION", status, f"Not processed: {state.detail}"))
+        for row in state.rows:
+            if row.execution_status != "PENDING":
+                continue
+            if row.planned_action == "NONE":
+                row.execution_status = "SKIPPED"
+                row.execution_detail = row.execution_detail or row.skip_reason
+            else:
+                row.execution_status = "NOT_ATTEMPTED"
+                row.execution_detail = f"Not attempted: {state.detail or 'run stopped before this row'}"
+        state.rows.sort(key=_row_sort_key)
+        state.recon.sort(key=_recon_sort_key)
+        summary = self._summarize(state, apps_processed)
+        self.last_summary = summary
+        self._write_outputs(summary, state.rows, state.recon, paths)
+        return summary
+
+    def _write_file(self, kind: str, path: Path, writer: Callable[[Path], None]) -> None:
+        try:
+            writer(path)
+        except PermissionError as exc:
+            alternative = timestamped_sibling(path)
+            print(
+                f"Warning: cannot replace {path} ({exc}); close it if it is open in Excel. "
+                f"Writing {alternative} instead.",
+                file=sys.stderr,
             )
-            target = [{"component_id": row.component_id, "cve_name": row.cve_name}]
-            step_results: list[str] = []
-
-            try:
-                for step_action in steps:
-                    resp = self.veracode.create_sca_annotations(
-                        app_guid=row.app_guid,
-                        action=step_action,
-                        comment=row.comment_text,
-                        targets=target,
-                    )
-                    changed = resp.get("state_changed")
-                    step_results.append(f"{step_action}:state_changed={changed}")
-                    if step_action == "COMMENT":
-                        self.ledger.record_commented(row.app_guid, row.component_id, row.cve_name)
-                mutated_keys.add(dedup_key)
-                row.execution_status = "APPLIED"
-                row.execution_detail = "; ".join(step_results)
-                applied += 1
-            except VeracodeAuthError:
-                raise
-            except VeracodeApiError as exc:
-                row.execution_status = "FAILED"
-                row.execution_detail = "; ".join(step_results + [f"FAILED:{exc}"])
-                failed += 1
-
-        return applied, failed, skipped_by_cap
+            writer(alternative)
+            path = alternative
+        self.written_paths[kind] = path
 
     def _write_outputs(
         self,
         summary: RunSummary,
         all_rows: list[EvaluatedFindingRow],
         all_recon: list[ReconciliationRow],
+        paths: OutputPaths,
+    ) -> None:
+        cfg = self.config
+        self._write_file("csv", paths.csv, lambda p: atomic_write_csv(
+            p, REPORT_FIELDNAMES, (row_to_csv_dict(r) for r in all_rows), cfg.excel_bom, cfg.raw_cells))
+        self._write_file("recon", paths.recon, lambda p: atomic_write_csv(
+            p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in all_recon), cfg.excel_bom, cfg.raw_cells))
+        plan_payload = {
+            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "mode": cfg.mode,
+            "mitigation_action": cfg.mitigation_action,
+            "filters": plan_filters(cfg),
+            "status": summary.status,
+            "summary": asdict(summary),
+            "actions": [row_to_plan_action(r) for r in all_rows],
+        }
+        self._write_file("plan", paths.plan, lambda p: atomic_write_json(p, plan_payload))
+
+    @staticmethod
+    def _paths(output_csv: Path, plan_json: Optional[Path], recon_csv: Optional[Path]) -> OutputPaths:
+        return OutputPaths(
+            csv=output_csv,
+            plan=plan_json or default_plan_path(output_csv),
+            recon=recon_csv or default_recon_path(output_csv),
+        )
+
+    def run(
+        self,
+        applications: list[dict[str, Any]],
         output_csv: Path,
         plan_json: Optional[Path] = None,
         recon_csv: Optional[Path] = None,
-    ) -> None:
-        atomic_write_csv(
-            path=output_csv,
-            fieldnames=REPORT_FIELDNAMES,
-            rows=(row_to_csv_dict(r) for r in all_rows),
-            excel_bom=self.config.excel_bom,
-            raw_cells=self.config.raw_cells,
-        )
+    ) -> tuple[RunSummary, list[EvaluatedFindingRow], list[ReconciliationRow]]:
+        paths = self._paths(output_csv, plan_json, recon_csv)
+        state = _RunState(pending_apps={_app_identity(a)[0]: a for a in applications})
+        try:
+            self._fetch_all(applications, state, state.rows)
+            state.rows.sort(key=_row_sort_key)
+            self._apply_mutations(state.rows)
+        except BaseException as exc:
+            self._mark_stop(state, exc)
+            raise
+        finally:
+            summary = self._finish(state, len(applications), paths)
+        return summary, state.rows, state.recon
 
-        effective_recon = recon_csv or output_csv.with_name(f"{output_csv.stem}_reconciliation.csv")
-        atomic_write_csv(
-            path=effective_recon,
-            fieldnames=RECON_FIELDNAMES,
-            rows=(recon_to_csv_dict(r) for r in all_recon),
-            excel_bom=self.config.excel_bom,
-            raw_cells=self.config.raw_cells,
-        )
+    def _config_from_plan(self, plan: dict[str, Any]) -> RunConfig:
+        raw_filters = plan.get("filters")
+        filters: dict[str, Any] = raw_filters if isinstance(raw_filters, dict) else {}
+        changes: dict[str, Any] = {name: filters[name] for name in PLAN_BOOL_FILTERS if name in filters}
+        if "severity_gte" in filters:
+            changes["severity_gte"] = filters["severity_gte"]
+        if "cve_filter" in filters:
+            changes["cve_filter"] = frozenset(str(c).strip().upper() for c in filters["cve_filter"])
+        action = str(plan.get("mitigation_action") or "").strip().upper() or self.config.mitigation_action
+        return dataclasses.replace(self.config, mitigation_action=action, include_non_matched=True, **changes)
 
-        effective_plan = plan_json or output_csv.with_name(f"{output_csv.stem}_plan.json")
-        plan_payload = {
-            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "mode": self.config.mode,
-            "mitigation_action": self.config.mitigation_action,
-            "summary": asdict(summary),
-            "actions": [
-                {
-                    "app_name": r.app_name,
-                    "app_guid": r.app_guid,
-                    "context": r.context_name,
-                    "detected_rh_products": r.detected_rh_products,
-                    "artifact_type": r.artifact_type,
-                    "component_id": r.component_id,
-                    "component_filename": r.component_filename,
-                    "resolved_maven_gav": r.resolved_maven_gav,
-                    "cve_name": r.cve_name,
-                    "severity_num": r.severity_num,
-                    "severity_label": r.severity_label,
-                    "violates_policy": r.violates_policy,
-                    "finding_status": r.finding_status,
-                    "finding_resolution": r.finding_resolution,
-                    "veracode_version": r.veracode_version,
-                    "real_artifact_version": r.real_artifact_version,
-                    "upstream_version": r.upstream_version,
-                    "classification": r.classification,
-                    "confidence": r.confidence,
-                    "matched": r.matched,
-                    "planned_action": r.planned_action,
-                    "skip_reason": r.skip_reason,
-                    "execution_status": r.execution_status,
-                    "execution_detail": r.execution_detail,
-                    "comment": r.comment_text,
-                    "evidence": {
-                        "vex_status": r.vex_status,
-                        "vex_justification": r.vex_justification,
-                        "vex_cpe": r.vex_cpe,
-                        "vex_url": r.vex_url,
-                        "rhsa_url": r.rhsa_url,
-                        "rh_fixed_version": r.rh_fixed_version,
-                        "osv_vuln_id": r.osv_vuln_id,
-                        "osv_fixed_version": r.osv_fixed_version,
-                        "override_id": r.override_id,
-                    },
-                }
-                for r in all_rows
-            ],
+    def _select_plan_items(
+        self,
+        plan: dict[str, Any],
+        app_guid_filter: Optional[str],
+        app_guids_filter: Optional[frozenset[str]],
+        app_names_filter: Optional[frozenset[str]],
+    ) -> list[dict[str, Any]]:
+        has_app_filter = app_guid_filter is not None or app_guids_filter is not None or app_names_filter is not None
+        selected: list[dict[str, Any]] = []
+        for item in plan["actions"]:
+            app_guid = _text(item, "app_guid").strip()
+            app_name = (_text(item, "app_name") or app_guid).strip()
+            cve_name = _text(item, "cve_name").strip().upper()
+            if not app_guid or not _text(item, "component_id").strip() or not cve_name:
+                continue
+            if self.config.cve_filter and cve_name not in self.config.cve_filter:
+                continue
+            if has_app_filter:
+                guid_match = (app_guid_filter is not None and app_guid.lower() == app_guid_filter.lower()) or (
+                    app_guids_filter is not None and app_guid.lower() in app_guids_filter
+                )
+                name_match = app_names_filter is not None and app_name.lower() in app_names_filter
+                if not (guid_match or name_match):
+                    continue
+            selected.append(item)
+        return selected
+
+    @staticmethod
+    def _match_plan_items(
+        items: list[dict[str, Any]],
+        live_rows: list[EvaluatedFindingRow],
+        recon: list[ReconciliationRow],
+    ) -> list[EvaluatedFindingRow]:
+        live = {(r.app_guid.lower(), r.context_name, r.component_id, r.cve_name): r for r in live_rows}
+        failed = {
+            (r.app_guid.lower(), r.context_name)
+            for r in recon
+            if r.status not in HEALTHY_RECON and r.status != "DEGRADED"
         }
-        atomic_write_json(effective_plan, plan_payload)
+        matched: list[EvaluatedFindingRow] = []
+        for item in items:
+            if not _plan_item_executable(item):
+                matched.append(_row_from_plan_item(item, _plan_item_skip_reason(item), "SKIPPED", "Not planned"))
+                continue
+            app_guid = _text(item, "app_guid").strip().lower()
+            context = _text(item, "context", "POLICY")
+            key = (app_guid, context, _text(item, "component_id").strip(), _text(item, "cve_name").strip().upper())
+            row = live.get(key)
+            if row is None:
+                unverified = (
+                    (app_guid, "APPLICATION") in failed
+                    or (app_guid, context) in failed
+                    or (context.startswith("SANDBOX:") and (app_guid, "SANDBOX_LIST") in failed)
+                )
+                reason = "FINDINGS_FETCH_FAILED" if unverified else "FINDING_GONE"
+                detail = "Could not re-check the finding" if unverified else "Finding no longer present in this context"
+                matched.append(_row_from_plan_item(item, reason, "SKIPPED", detail))
+                continue
+            if row.finding_status == "CLOSED":
+                row.planned_action, row.skip_reason = "NONE", "FINDING_GONE"
+                row.execution_detail = "Finding is now CLOSED"
+            elif not row.matched:
+                row.planned_action, row.skip_reason = "NONE", "EVIDENCE_CHANGED"
+                row.execution_detail = row.execution_detail or f"Evidence now says {row.classification}"
+            matched.append(row)
+        return matched
 
     def run_from_plan(
         self,
@@ -943,245 +1688,38 @@ class RedHatMavenScaTriager:
         app_guids_filter: Optional[frozenset[str]] = None,
         app_names_filter: Optional[frozenset[str]] = None,
     ) -> tuple[RunSummary, list[EvaluatedFindingRow], list[ReconciliationRow]]:
-        raw_plan = json.loads(input_plan_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_plan, dict) or not isinstance(raw_plan.get("actions"), list):
-            raise ValueError(f"Invalid plan JSON structure in {input_plan_path}")
-        raw_actions = raw_plan["actions"]
-
-        has_app_filter = bool(app_guid_filter or app_guids_filter or app_names_filter)
-        filtered_items: list[dict[str, Any]] = []
-        for item in raw_actions:
-            if not isinstance(item, dict) or item.get("skip") is True:
+        plan = load_plan(input_plan_path)
+        paths = self._paths(output_csv, plan_json, recon_csv)
+        if paths.plan.resolve() == input_plan_path.resolve():
+            paths.plan = executed_plan_path(output_csv, self.config.mode)
+        items = self._select_plan_items(plan, app_guid_filter, app_guids_filter, app_names_filter)
+        apps: dict[str, dict[str, Any]] = {}
+        initial_rows: list[EvaluatedFindingRow] = []
+        for item in items:
+            if not _plan_item_executable(item):
+                initial_rows.append(_row_from_plan_item(item, _plan_item_skip_reason(item), "PENDING", ""))
                 continue
-            app_guid = str(item.get("app_guid") or "").strip()
-            app_name = str(item.get("app_name") or app_guid).strip()
-            if has_app_filter:
-                guid_match = (
-                    (app_guid_filter is not None and app_guid.lower() == app_guid_filter.lower())
-                    or (app_guids_filter is not None and app_guid.lower() in app_guids_filter)
-                )
-                name_match = app_names_filter is not None and app_name.lower() in app_names_filter
-                if not (guid_match or name_match):
-                    continue
-            filtered_items.append(item)
-
-        app_guids = sorted({str(a.get("app_guid") or "").strip() for a in filtered_items if a.get("app_guid")})
-        annotations_by_app: dict[str, dict[tuple[str, str], ExistingAnnotationState]] = {}
-        failed_annotation_apps: set[str] = set()
-        recon_rows: list[ReconciliationRow] = []
-
-        for app_guid in app_guids:
-            app_label = next(
-                (str(a.get("app_name") or app_guid) for a in filtered_items if str(a.get("app_guid") or "").strip() == app_guid),
-                app_guid,
-            )
+            guid = _text(item, "app_guid").strip()
+            apps.setdefault(guid.lower(), {"guid": guid, "profile": {"name": _text(item, "app_name") or guid}})
+            row = _row_from_plan_item(item, "", "PENDING", "")
+            row.planned_action = _text(item, "planned_action")
+            initial_rows.append(row)
+        applications = list(apps.values())
+        state = _RunState(rows=initial_rows, pending_apps={_app_identity(a)[0]: a for a in applications})
+        saved_config = self.config
+        self.config = self._config_from_plan(plan)
+        try:
+            live_rows: list[EvaluatedFindingRow] = []
+            self._fetch_all(applications, state, live_rows)
+            state.rows = self._match_plan_items(items, live_rows, state.recon)
+            state.rows.sort(key=_row_sort_key)
+            self._apply_mutations(state.rows)
+        except BaseException as exc:
+            self._mark_stop(state, exc)
+            raise
+        finally:
             try:
-                raw_ann = self.veracode.get_sca_annotations(app_guid)
-                annotations_by_app[app_guid] = build_annotation_index(raw_ann)
-                recon_rows.append(
-                    ReconciliationRow(
-                        app_name=app_label,
-                        app_guid=app_guid,
-                        context_name="PLAN_ANNOTATIONS_FETCH",
-                        detected_rh_products="",
-                        expected_findings=0,
-                        retrieved_findings=0,
-                        evaluated_findings=0,
-                        redhat_jar_findings=0,
-                        matched_findings=0,
-                        status="OK",
-                        detail="",
-                    )
-                )
-            except VeracodeAuthError:
-                raise
-            except VeracodeApiError as exc:
-                annotations_by_app[app_guid] = {}
-                failed_annotation_apps.add(app_guid)
-                recon_rows.append(
-                    ReconciliationRow(
-                        app_name=app_label,
-                        app_guid=app_guid,
-                        context_name="PLAN_ANNOTATIONS_FETCH",
-                        detected_rh_products="",
-                        expected_findings=0,
-                        retrieved_findings=0,
-                        evaluated_findings=0,
-                        redhat_jar_findings=0,
-                        matched_findings=0,
-                        status="FAILED",
-                        detail=str(exc),
-                    )
-                )
-
-        rows: list[EvaluatedFindingRow] = []
-        for item in filtered_items:
-            app_guid = str(item.get("app_guid") or "").strip()
-            component_id = str(item.get("component_id") or "").strip()
-            cve_name = str(item.get("cve_name") or "").strip().upper()
-            if not app_guid or not component_id or not cve_name:
-                continue
-            if self.config.cve_filter and cve_name not in self.config.cve_filter:
-                continue
-
-            matched = bool(item.get("matched", True)) and bool(item.get("comment"))
-            if not matched:
-                continue
-
-            ev = item.get("evidence") or {}
-            decision = EvidenceDecision(
-                matched=True,
-                classification=str(item.get("classification") or "PLAN_ITEM"),
-                confidence=str(item.get("confidence") or "HIGH"),
-                reason_summary="",
-                vex_status=str(ev.get("vex_status") or ""),
-                vex_justification=str(ev.get("vex_justification") or ""),
-                vex_cpe=str(ev.get("vex_cpe") or ""),
-                vex_url=str(ev.get("vex_url") or ""),
-                rhsa_url=str(ev.get("rhsa_url") or ""),
-                rh_fixed_version=str(ev.get("rh_fixed_version") or ""),
-                osv_vuln_id=str(ev.get("osv_vuln_id") or ""),
-                osv_fixed_version=str(ev.get("osv_fixed_version") or ""),
-                resolved_maven_gav=str(item.get("resolved_maven_gav") or ""),
-                override_id=str(ev.get("override_id") or ""),
-            )
-            existing = annotations_by_app.get(app_guid, {}).get(
-                (component_id, cve_name),
-                ExistingAnnotationState(),
-            )
-            if app_guid in failed_annotation_apps and self.config.mode != "dry-run" and not self.config.force:
-                planned_action, skip_reason = "NONE", "ANNOTATIONS_FETCH_FAILED"
-            else:
-                planned_action, skip_reason = plan_action_for_finding(
-                    mode=self.config.mode,
-                    mitigation_action=self.config.mitigation_action,
-                    decision=decision,
-                    existing=existing,
-                    finding_resolution_status="",
-                    force=self.config.force,
-                    quarkus_app_detected=True,
-                    require_quarkus_app=False,
-                    commented_in_ledger=self.ledger.has_commented(app_guid, component_id, cve_name),
-                )
-            rows.append(
-                EvaluatedFindingRow(
-                    app_name=str(item.get("app_name") or app_guid),
-                    app_guid=app_guid,
-                    context_name=str(item.get("context") or "POLICY"),
-                    detected_rh_products=str(item.get("detected_rh_products") or ""),
-                    artifact_type=str(item.get("artifact_type") or "REDHAT_BUILD"),
-                    component_id=component_id,
-                    component_filename=str(item.get("component_filename") or ""),
-                    resolved_maven_gav=decision.resolved_maven_gav,
-                    cve_name=cve_name,
-                    severity_num=int(item.get("severity_num") or 0),
-                    severity_label=str(item.get("severity_label") or ""),
-                    violates_policy=bool(item.get("violates_policy")),
-                    finding_status=str(item.get("finding_status") or "OPEN"),
-                    finding_resolution=str(item.get("finding_resolution") or ""),
-                    veracode_version=str(item.get("veracode_version") or ""),
-                    real_artifact_version=str(item.get("real_artifact_version") or ""),
-                    upstream_version=str(item.get("upstream_version") or ""),
-                    classification=decision.classification,
-                    confidence=decision.confidence,
-                    matched=True,
-                    vex_status=decision.vex_status,
-                    vex_justification=decision.vex_justification,
-                    vex_cpe=decision.vex_cpe,
-                    vex_url=decision.vex_url,
-                    rhsa_url=decision.rhsa_url,
-                    rh_fixed_version=decision.rh_fixed_version,
-                    osv_vuln_id=decision.osv_vuln_id,
-                    osv_fixed_version=decision.osv_fixed_version,
-                    override_id=decision.override_id,
-                    existing_annotation_status=existing.status,
-                    existing_annotation_reason=existing.reason,
-                    planned_action=planned_action,
-                    skip_reason=skip_reason,
-                    execution_status="DRY_RUN" if self.config.mode == "dry-run" else "PENDING",
-                    execution_detail="",
-                    comment_text=str(item.get("comment") or ""),
-                )
-            )
-
-        applied, failed, _ = self._apply_mutations(rows)
-        summary = RunSummary(
-            apps_processed=len(app_guids),
-            contexts_processed=len(recon_rows),
-            total_sca_findings=len(rows),
-            evaluated_findings=len(rows),
-            redhat_jar_findings=sum(1 for r in rows if r.artifact_type == "REDHAT_BUILD"),
-            matched_findings=len(rows),
-            planned_mutations=sum(1 for r in rows if r.planned_action != "NONE"),
-            applied_mutations=applied,
-            skipped_findings=sum(1 for r in rows if r.planned_action == "NONE"),
-            failed_mutations=failed,
-            context_failures=sum(1 for r in recon_rows if r.status != "OK"),
-        )
-        summary.complete = summary.context_failures == 0 and summary.failed_mutations == 0
-        safe_plan_json = plan_json or output_csv.with_name(f"{output_csv.stem}_plan.json")
-        if safe_plan_json.resolve() == input_plan_path.resolve():
-            safe_plan_json = output_csv.with_name(f"{output_csv.stem}_{self.config.mode}_executed_plan.json")
-        self._write_outputs(summary, rows, recon_rows, output_csv, safe_plan_json, recon_csv)
-        return summary, rows, recon_rows
-
-    def run(
-        self,
-        applications: list[dict[str, Any]],
-        output_csv: Path,
-        plan_json: Optional[Path] = None,
-        recon_csv: Optional[Path] = None,
-    ) -> tuple[RunSummary, list[EvaluatedFindingRow], list[ReconciliationRow]]:
-        all_rows: list[EvaluatedFindingRow] = []
-        all_recon: list[ReconciliationRow] = []
-        summary = RunSummary(apps_processed=len(applications))
-
-        workers = max(1, min(self.config.max_workers, len(applications) or 1))
-        if workers == 1:
-            for app in applications:
-                rows, recon, total_sca = self._process_application(app)
-                all_rows.extend(rows)
-                all_recon.extend(recon)
-                summary.total_sca_findings += total_sca
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(self._process_application, app) for app in applications]
-                try:
-                    for future in as_completed(futures):
-                        rows, recon, total_sca = future.result()
-                        all_rows.extend(rows)
-                        all_recon.extend(recon)
-                        summary.total_sca_findings += total_sca
-                except BaseException:
-                    for f in futures:
-                        f.cancel()
-                    raise
-
-        all_rows.sort(
-            key=lambda r: (
-                r.app_name.lower(),
-                r.context_name,
-                -r.severity_num,
-                r.cve_name,
-                r.component_filename.lower(),
-            )
-        )
-        all_recon.sort(key=lambda r: (r.app_name.lower(), r.context_name))
-
-        applied, failed, _ = self._apply_mutations(all_rows)
-
-        summary.contexts_processed = len(all_recon)
-        summary.evaluated_findings = sum(r.evaluated_findings for r in all_recon)
-        summary.redhat_jar_findings = sum(r.redhat_jar_findings for r in all_recon)
-        summary.matched_findings = sum(r.matched_findings for r in all_recon)
-        summary.planned_mutations = sum(1 for r in all_rows if r.planned_action != "NONE")
-        summary.applied_mutations = applied
-        summary.failed_mutations = failed
-        summary.skipped_findings = sum(1 for r in all_rows if r.planned_action == "NONE")
-        summary.context_failures = sum(
-            1 for r in all_recon if r.status not in ("OK", "NO_SCAN", "SKIPPED")
-        )
-        summary.complete = summary.context_failures == 0 and summary.failed_mutations == 0
-
-        self._write_outputs(summary, all_rows, all_recon, output_csv, plan_json, recon_csv)
-        return summary, all_rows, all_recon
+                summary = self._finish(state, len(applications), paths)
+            finally:
+                self.config = saved_config
+        return summary, state.rows, state.recon
