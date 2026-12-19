@@ -8,6 +8,7 @@ import json
 import os
 import random
 import ssl
+import string
 import threading
 import time
 from pathlib import Path
@@ -19,6 +20,8 @@ from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 from veracode_api_signing.exceptions import VeracodeAPISigningException, VeracodeCredentialsError
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 from veracode_api_signing.regions import get_region_for_api_credential
+
+from .textfile import read_text
 
 REGION_API_BASES: dict[str, str] = {
     "e": "https://api.veracode.eu",
@@ -169,6 +172,37 @@ def _name_queries(name: str) -> list[str]:
     return [name] if encoded == name else [name, encoded]
 
 
+def _credentials_file_error(exc: BaseException) -> str:
+    if isinstance(exc, UnicodeDecodeError):
+        return "it is not UTF-8 or UTF-16 text"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror or 'cannot read it'}"
+    if isinstance(exc, configparser.MissingSectionHeaderError):
+        return f"line {exc.lineno} comes before the first [profile] header"
+    if isinstance(exc, configparser.DuplicateSectionError):
+        return f"section [{exc.section}] appears twice (line {exc.lineno})"
+    if isinstance(exc, configparser.DuplicateOptionError):
+        return f"{exc.option} appears twice in [{exc.section}] (line {exc.lineno})"
+    if isinstance(exc, configparser.ParsingError):
+        lines = ", ".join(str(error[0]) for error in getattr(exc, "errors", []))
+        return f"line {lines} is not a 'name = value' entry" if lines else "it is not an INI file"
+    return f"{type(exc).__name__} while parsing it"
+
+
+def _credential_shape(value: str) -> str:
+    body = value.rsplit("-", 1)[-1]
+    kind = "hex" if body and all(c in string.hexdigits for c in body) else "not hex"
+    return f"{len(value)} characters, {kind}"
+
+
+def _signing_error(api_key_id: str, api_key_secret: str) -> str:
+    return (
+        f"HMAC signing failed: the API key ID ({_credential_shape(api_key_id)}) or secret "
+        f"({_credential_shape(api_key_secret)}) is malformed; expected a 32-character hex ID and a 128-character "
+        "hex secret, each with or without its region prefix. Check for quotes, spaces or a truncated value"
+    )
+
+
 def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
     api_id = (
         os.environ.get("VERACODE_API_KEY_ID")
@@ -185,8 +219,12 @@ def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
 
     creds_path = Path.home() / ".veracode" / "credentials"
     if creds_path.is_file():
-        parser = configparser.ConfigParser()
-        parser.read(creds_path, encoding="utf-8")
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(read_text(creds_path), source=str(creds_path))
+        except (OSError, ValueError, configparser.Error) as exc:
+            message = f"Cannot read the Veracode credentials file {creds_path}: {_credentials_file_error(exc)}"
+            raise VeracodeAuthError(message) from None
         if parser.has_section(profile):
             api_id = parser.get(profile, "veracode_api_key_id", fallback="").strip()
             api_secret = parser.get(profile, "veracode_api_key_secret", fallback="").strip()
@@ -331,8 +369,8 @@ class VeracodeClient:
                     timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
                     verify=self.verify,
                 )
-            except VeracodeAPISigningException as exc:
-                raise VeracodeAuthError(f"HMAC signing failed: {exc}") from exc
+            except VeracodeAPISigningException:
+                raise VeracodeAuthError(_signing_error(self._api_key_id, self._api_key_secret)) from None
             except requests.RequestException as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if self._retry_exception(exc, is_write) and attempt < self.max_attempts:
