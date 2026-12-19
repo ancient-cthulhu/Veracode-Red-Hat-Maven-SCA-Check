@@ -39,6 +39,7 @@ ALWAYS_REPORTED = frozenset({EVIDENCE_UNAVAILABLE, EVALUATION_ERROR})
 MAX_CONSECUTIVE_POST_FAILURES = 5
 POLL_SECONDS = 0.5
 REPLACE_ATTEMPTS = 5
+LEDGER_LOCK_SECONDS = 30.0
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
 HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
@@ -301,6 +302,47 @@ class _RunState:
     detail: str = ""
 
 
+class _FileLock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._handle: Any = None
+
+    def __enter__(self) -> _FileLock:
+        handle = open(self.path, "a+b")
+        deadline = time.monotonic() + LEDGER_LOCK_SECONDS
+        while True:
+            try:
+                _lock_first_byte(handle, True)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    handle.close()
+                    raise
+                time.sleep(0.01)
+        self._handle = handle
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        try:
+            _lock_first_byte(self._handle, False)
+        finally:
+            self._handle.close()
+
+
+def _lock_first_byte(handle: Any, lock: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
+
+
+def _ledger_lock(path: Path) -> _FileLock:
+    return _FileLock(path.with_name(path.name + ".lock"))
+
+
 class CommentLedger:
     def __init__(self, path: Optional[Path]) -> None:
         self.path = path
@@ -309,7 +351,8 @@ class CommentLedger:
         self.write_error = ""
         if self.path is not None and self.path.exists():
             try:
-                raw = read_json(self.path)
+                with _ledger_lock(self.path):
+                    raw = read_json(self.path)
             except (OSError, ValueError) as exc:
                 raise LedgerError(f"comment ledger {self.path} is unreadable: {exc}") from exc
             if not isinstance(raw, list):
@@ -340,10 +383,11 @@ class CommentLedger:
             self._keys.add(self._encode(app_guid, component_id, cve_name))
             if self.path is None:
                 return
-            self._keys |= self._stored_keys()
-            snapshot = sorted(self._keys)
             try:
-                atomic_write_json(self.path, snapshot)
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with _ledger_lock(self.path):
+                    self._keys |= self._stored_keys()
+                    atomic_write_json(self.path, sorted(self._keys))
             except OSError as exc:
                 if not self.write_error:
                     print(
