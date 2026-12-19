@@ -794,11 +794,11 @@ def preflight_output(path: Path) -> tuple[Path, str]:
         raise OutputPathError(f"output path is a directory: {path}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, probe = tempfile.mkstemp(prefix=".write-probe.", dir=str(path.parent))
+        fd, probe = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
         os.close(fd)
         os.unlink(probe)
     except OSError as exc:
-        raise OutputPathError(f"cannot write to {path.parent}: {exc}") from exc
+        raise OutputPathError(f"cannot write {path.name} in {path.parent}: {exc}") from exc
     if output_is_locked(path):
         alternative = timestamped_sibling(path)
         return alternative, (
