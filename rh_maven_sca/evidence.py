@@ -218,9 +218,7 @@ class DiskJsonCache:
             return None
         safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", key)[:120]
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-        ns_dir = self.root / namespace
-        ns_dir.mkdir(parents=True, exist_ok=True)
-        return ns_dir / f"{safe_key}-{digest}.json"
+        return self.root / namespace / f"{safe_key}-{digest}.json"
 
     def is_fresh(self, record: dict[str, Any]) -> bool:
         if self.ttl_seconds <= 0:
@@ -255,6 +253,7 @@ class DiskJsonCache:
             return
         tmp_path: Optional[Path] = None
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
             tmp_path = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
