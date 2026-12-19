@@ -27,7 +27,7 @@ from .engine import (
     preflight_output,
     write_failure_outputs,
 )
-from .evidence import DiskJsonCache, EvidenceResolver, RuleBook
+from .evidence import RE_CVE, DiskJsonCache, EvidenceResolver, RuleBook
 from .parser import parse_product_cpe
 from .veracode_client import (
     RunInterrupted,
@@ -501,6 +501,14 @@ def _load_rules(args: argparse.Namespace) -> RuleBook:
     return rules
 
 
+def _cve_filter(value: Optional[str]) -> frozenset[str]:
+    cves = [c.strip().upper() for c in (value or "").split(",") if c.strip()]
+    bad = [c for c in cves if not RE_CVE.match(c)]
+    if bad:
+        raise UsageError(f"--cve expects CVE ids like CVE-2024-29025, got: {', '.join(bad)[:200]}")
+    return frozenset(cves)
+
+
 def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
     return RunConfig(
         mode=args.mode,
@@ -509,7 +517,7 @@ def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
         include_closed=args.include_closed,
         violates_policy_only=args.violates_policy,
         severity_gte=args.severity_gte,
-        cve_filter=frozenset(c.strip().upper() for c in (args.cve or "").split(",") if c.strip()),
+        cve_filter=_cve_filter(args.cve),
         require_quarkus_app=args.require_quarkus_app,
         redhat_jars_only=args.redhat_jars_only,
         use_sbom=not args.no_sbom,
