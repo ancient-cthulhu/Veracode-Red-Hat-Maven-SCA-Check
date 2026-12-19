@@ -8,12 +8,13 @@ import ssl
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from .engine import (
     RE_UUID,
     LedgerError,
     OutputPathError,
+    OutputPaths,
     RedHatMavenScaTriager,
     RunConfig,
     RunSummary,
@@ -23,6 +24,7 @@ from .engine import (
     executed_plan_path,
     load_plan,
     preflight_output,
+    write_failure_outputs,
 )
 from .evidence import DiskJsonCache, EvidenceResolver, RuleBook
 from .parser import parse_product_cpe
@@ -575,7 +577,7 @@ def _connect(args: argparse.Namespace) -> tuple[VeracodeClient, str]:
     return client, base_url
 
 
-def _check_identity(client: VeracodeClient, base_url: str) -> Optional[int]:
+def _check_identity(client: VeracodeClient, base_url: str) -> str:
     try:
         principal = client.get_principal()
     except VeracodeAuthError as exc:
@@ -584,12 +586,12 @@ def _check_identity(client: VeracodeClient, base_url: str) -> Optional[int]:
             "Check the API ID/key, the --profile section and the account's API roles.",
             file=sys.stderr,
         )
-        return 1
+        return f"authentication failed: {exc}"
     except VeracodeApiError as exc:
         print(f"Veracode connectivity check failed ({base_url}): {exc}", file=sys.stderr)
-        return 1
+        return f"connectivity check failed: {exc}"
     print(f"Veracode Identity : {describe_principal(principal)}")
-    return None
+    return ""
 
 
 def _names_missing(requested: list[str], apps: list[dict[str, Any]]) -> list[str]:
@@ -653,10 +655,9 @@ def _print_header(args: argparse.Namespace, prepared: Prepared, base_url: str, a
         print(f"Offline Evidence  : {args.offline}")
 
 
-def _print_summary(summary: Optional[RunSummary], triager: RedHatMavenScaTriager, missing: list[str]) -> None:
+def _print_summary(summary: Optional[RunSummary], paths: dict[str, Path], missing: list[str]) -> None:
     if summary is None:
         return
-    paths = triager.written_paths
     print("\nRun Summary")
     status = summary.status if not missing or summary.status != "COMPLETE" else "INCOMPLETE"
     print(f"  Status               : {status}" + (f" ({summary.detail})" if summary.detail else ""))
@@ -717,7 +718,7 @@ def _plan_filters_from_args(args: argparse.Namespace, prepared: Prepared) -> dic
 
 def _execute(
     args: argparse.Namespace, prepared: Prepared, client: VeracodeClient, base_url: str, triager: RedHatMavenScaTriager
-) -> Optional[tuple[RunSummary, list[str]]]:
+) -> Union[str, tuple[RunSummary, list[str]]]:
     if prepared.from_plan is not None:
         _print_header(args, prepared, base_url, None)
         summary, _, _ = triager.run_from_plan(
@@ -732,7 +733,7 @@ def _execute(
         applications, missing = select_applications(client, args, prepared)
     except VeracodeApiError as exc:
         print(f"Failed to list applications: {exc}", file=sys.stderr)
-        return None
+        return str(exc)
     if missing:
         print(f"Warning: requested application(s) not found: {', '.join(missing)}", file=sys.stderr)
     _print_header(args, prepared, base_url, len(applications))
@@ -745,38 +746,51 @@ def _execute(
     return summary, missing
 
 
+def _stopped(
+    prepared: Prepared, triager: Optional[RedHatMavenScaTriager], context: str, detail: str, code: int
+) -> int:
+    if triager is not None and triager.last_summary is not None:
+        _print_summary(triager.last_summary, triager.written_paths, [])
+        return code
+    paths = OutputPaths(csv=prepared.output_csv, plan=prepared.plan_json, recon=prepared.recon_csv)
+    status = "INTERRUPTED" if code == 130 else "ABORTED"
+    try:
+        summary, written = write_failure_outputs(prepared.config, paths, context, status, detail)
+    except OSError as exc:
+        print(f"Warning: could not write the report files: {exc}", file=sys.stderr)
+        return code
+    _print_summary(summary, written, [])
+    return code
+
+
 def _run(args: argparse.Namespace, prepared: Prepared) -> int:
     try:
         client, base_url = _connect(args)
     except VeracodeAuthError as exc:
         print(f"Authentication error: {exc}", file=sys.stderr)
-        return 1
+        return _stopped(prepared, None, "CREDENTIALS", str(exc), 1)
     except VeracodeRegionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     triager = _make_triager(args, prepared, client)
-    failed_identity = _check_identity(client, base_url)
-    if failed_identity is not None:
-        return failed_identity
     try:
+        identity_error = _check_identity(client, base_url)
+        if identity_error:
+            return _stopped(prepared, triager, "CONNECTIVITY", identity_error, 1)
         result = _execute(args, prepared, client, base_url, triager)
     except VeracodeAuthError as exc:
         print(f"Fatal authentication/permission error: {exc}", file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 1
+        return _stopped(prepared, triager, "RUN", str(exc), 1)
     except (KeyboardInterrupt, RunInterrupted):
-        print("Interrupted by user; partial outputs written." if triager.last_summary else "Interrupted by user.",
-              file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 130
+        print("Interrupted by user; partial outputs written.", file=sys.stderr)
+        return _stopped(prepared, triager, "RUN", "run interrupted by user", 130)
     except Exception as exc:
         print(f"Fatal error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 1
-    if result is None:
-        return 1
+        return _stopped(prepared, triager, "RUN", f"{type(exc).__name__}: {exc}", 1)
+    if isinstance(result, str):
+        return _stopped(prepared, triager, "APPLICATION_LIST", result, 1)
     summary, missing = result
-    _print_summary(summary, triager, missing)
+    _print_summary(summary, triager.written_paths, missing)
     return 0 if summary.complete and not missing else 1
 
 

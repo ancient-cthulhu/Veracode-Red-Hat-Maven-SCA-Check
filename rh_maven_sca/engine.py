@@ -917,6 +917,55 @@ def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _write_file(kind: str, path: Path, writer: Callable[[Path], None], written: dict[str, Path]) -> None:
+    try:
+        writer(path)
+    except PermissionError as exc:
+        alternative = timestamped_sibling(path)
+        print(
+            f"Warning: cannot replace {path} ({exc}); close it if it is open in Excel. "
+            f"Writing {alternative} instead.",
+            file=sys.stderr,
+        )
+        writer(alternative)
+        path = alternative
+    written[kind] = path
+
+
+def write_outputs(
+    config: RunConfig,
+    summary: RunSummary,
+    rows: list[EvaluatedFindingRow],
+    recon: list[ReconciliationRow],
+    paths: OutputPaths,
+    written: dict[str, Path],
+) -> None:
+    _write_file("csv", paths.csv, lambda p: atomic_write_csv(
+        p, REPORT_FIELDNAMES, (row_to_csv_dict(r) for r in rows), config.excel_bom, config.raw_cells), written)
+    _write_file("recon", paths.recon, lambda p: atomic_write_csv(
+        p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in recon), config.excel_bom, config.raw_cells), written)
+    plan_payload = {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "mode": config.mode,
+        "mitigation_action": config.mitigation_action,
+        "filters": plan_filters(config),
+        "status": summary.status,
+        "summary": asdict(summary),
+        "actions": [row_to_plan_action(r) for r in rows],
+    }
+    _write_file("plan", paths.plan, lambda p: atomic_write_json(p, plan_payload), written)
+
+
+def write_failure_outputs(
+    config: RunConfig, paths: OutputPaths, context: str, status: str, detail: str
+) -> tuple[RunSummary, dict[str, Path]]:
+    summary = RunSummary(status=status, detail=detail, complete=False, context_failures=1)
+    recon = [_recon_row("", "", context, "INTERRUPTED" if status == "INTERRUPTED" else "FAILED", detail)]
+    written: dict[str, Path] = {}
+    write_outputs(config, summary, [], recon, paths, written)
+    return summary, written
+
+
 def row_to_csv_dict(row: EvaluatedFindingRow) -> dict[str, Any]:
     return {
         "Application Name": row.app_name,
@@ -1590,45 +1639,8 @@ class RedHatMavenScaTriager:
         state.recon.sort(key=_recon_sort_key)
         summary = self._summarize(state, apps_processed)
         self.last_summary = summary
-        self._write_outputs(summary, state.rows, state.recon, paths)
+        write_outputs(self.config, summary, state.rows, state.recon, paths, self.written_paths)
         return summary
-
-    def _write_file(self, kind: str, path: Path, writer: Callable[[Path], None]) -> None:
-        try:
-            writer(path)
-        except PermissionError as exc:
-            alternative = timestamped_sibling(path)
-            print(
-                f"Warning: cannot replace {path} ({exc}); close it if it is open in Excel. "
-                f"Writing {alternative} instead.",
-                file=sys.stderr,
-            )
-            writer(alternative)
-            path = alternative
-        self.written_paths[kind] = path
-
-    def _write_outputs(
-        self,
-        summary: RunSummary,
-        all_rows: list[EvaluatedFindingRow],
-        all_recon: list[ReconciliationRow],
-        paths: OutputPaths,
-    ) -> None:
-        cfg = self.config
-        self._write_file("csv", paths.csv, lambda p: atomic_write_csv(
-            p, REPORT_FIELDNAMES, (row_to_csv_dict(r) for r in all_rows), cfg.excel_bom, cfg.raw_cells))
-        self._write_file("recon", paths.recon, lambda p: atomic_write_csv(
-            p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in all_recon), cfg.excel_bom, cfg.raw_cells))
-        plan_payload = {
-            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "mode": cfg.mode,
-            "mitigation_action": cfg.mitigation_action,
-            "filters": plan_filters(cfg),
-            "status": summary.status,
-            "summary": asdict(summary),
-            "actions": [row_to_plan_action(r) for r in all_rows],
-        }
-        self._write_file("plan", paths.plan, lambda p: atomic_write_json(p, plan_payload))
 
     @staticmethod
     def _paths(output_csv: Path, plan_json: Optional[Path], recon_csv: Optional[Path]) -> OutputPaths:
