@@ -474,6 +474,9 @@ def _resolve_output_paths(args: argparse.Namespace, from_plan: Optional[Path]) -
     named = [("--output", output_csv), ("plan JSON", plan_json), ("reconciliation CSV", recon_csv)]
     if from_plan is not None:
         named.append(("--from-plan", from_plan))
+    for label, value in (("--rules", args.rules), ("--apps-file", args.apps_file), ("--ca-cert", args.ca_cert)):
+        if value and str(value).strip():
+            named.append((label, Path(str(value).strip()).resolve()))
     for index, (label_a, path_a) in enumerate(named):
         for label_b, path_b in named[index + 1:]:
             if _same_path(path_a, path_b):
