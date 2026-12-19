@@ -1043,6 +1043,8 @@ class RedHatMavenScaTriager:
         self.ledger = CommentLedger(config.ledger_path if config.mode == "comment" else None)
         client_event = getattr(veracode_client, "stop_event", None)
         self.stop_event: threading.Event = client_event if isinstance(client_event, threading.Event) else threading.Event()
+        if isinstance(getattr(evidence_resolver, "stop_event", None), threading.Event):
+            evidence_resolver.stop_event = self.stop_event
         self.last_summary: Optional[RunSummary] = None
         self.written_paths: dict[str, Path] = {}
         self._post_attempts = 0

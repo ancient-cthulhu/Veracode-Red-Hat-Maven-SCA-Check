@@ -28,6 +28,7 @@ from .parser import (
     split_redhat_version,
     veracode_version_candidates,
 )
+from .veracode_client import RunInterrupted, parse_retry_after
 
 RH_VEX_FEED_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex-feed/{year}/{cve_lower}.json"
 RH_VEX_LEGACY_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex/{year}/{cve_lower}.json"
@@ -60,6 +61,8 @@ FLAG_CODE_NOT_PRESENT = "vulnerable_code_not_present"
 HOST_FAILURE_LIMIT = 5
 FETCH_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_RETRY_AFTER = 60.0
+PAUSE_SLICE = 0.25
 OSV_MAX_PAGES = 20
 
 RE_CVE = re.compile(r"^CVE-(\d{4})-\d+$", re.IGNORECASE)
@@ -542,6 +545,18 @@ class EvidenceResolver:
         self._run_memo: dict[str, tuple[bool, Any]] = {}
         self._doc_index: dict[str, VexDocument] = {}
         self._host_failures: dict[str, int] = {}
+        self.stop_event = threading.Event()
+
+    def _pause(self, seconds: float) -> None:
+        remaining = max(0.0, seconds)
+        while True:
+            if self.stop_event.is_set():
+                raise RunInterrupted("Run interrupted")
+            if remaining <= 0:
+                return
+            step = min(remaining, PAUSE_SLICE)
+            time.sleep(step)
+            remaining -= step
 
     def _get_session(self) -> requests.Session:
         if self._injected_session is not None:
@@ -582,6 +597,8 @@ class EvidenceResolver:
             )
         problem = ""
         for attempt in range(FETCH_ATTEMPTS):
+            self._pause(0)
+            wait = self.retry_backoff * (attempt + 1)
             try:
                 resp = self._send(method, url, headers, body)
             except requests.RequestException as exc:
@@ -591,8 +608,14 @@ class EvidenceResolver:
                     self._note_host(host, resp.status_code in (200, 304, 404))
                     return resp
                 problem = f"HTTP {resp.status_code}"
-            if attempt + 1 < FETCH_ATTEMPTS and self.retry_backoff > 0:
-                time.sleep(self.retry_backoff * (attempt + 1))
+                if resp.headers.get("Retry-After"):
+                    delay = parse_retry_after(resp.headers.get("Retry-After"), wait)
+                    if delay > MAX_RETRY_AFTER:
+                        problem = f"{problem}, Retry-After {delay:.0f}s is longer than {MAX_RETRY_AFTER:.0f}s"
+                        break
+                    wait = max(wait, delay)
+            if attempt + 1 < FETCH_ATTEMPTS:
+                self._pause(wait)
         self._note_host(host, False)
         raise EvidenceUnavailable(source, url, problem)
 
