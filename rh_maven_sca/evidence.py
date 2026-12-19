@@ -214,7 +214,7 @@ class DiskJsonCache:
         if self.root is None:
             return None
         safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", key)[:120]
-        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
         ns_dir = self.root / namespace
         ns_dir.mkdir(parents=True, exist_ok=True)
         return ns_dir / f"{safe_key}-{digest}.json"
