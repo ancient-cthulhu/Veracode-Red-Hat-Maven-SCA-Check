@@ -628,7 +628,7 @@ class EvidenceResolver:
     def _json_body(self, source: str, url: str, resp: requests.Response) -> Any:
         try:
             return resp.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise EvidenceUnavailable(source, url, f"invalid JSON in HTTP 200 response ({exc})") from exc
 
     def _download(
