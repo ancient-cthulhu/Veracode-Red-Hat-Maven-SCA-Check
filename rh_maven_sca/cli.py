@@ -4,6 +4,7 @@ import argparse
 import codecs
 import math
 import os
+import signal
 import ssl
 import sys
 from dataclasses import dataclass, field
@@ -834,8 +835,11 @@ def _run(args: argparse.Namespace, prepared: Prepared) -> int:
     return 0 if summary.complete and not missing else 1
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    _configure_streams()
+def _terminate(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
+def _main(argv: Optional[list[str]]) -> int:
     args = build_parser().parse_args(argv)
     try:
         prepared = prepare(args)
@@ -846,3 +850,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted by user.", file=sys.stderr)
         return 130
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    _configure_streams()
+    try:
+        previous = signal.signal(signal.SIGTERM, _terminate)
+    except ValueError:
+        previous = None
+    try:
+        return _main(argv)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
