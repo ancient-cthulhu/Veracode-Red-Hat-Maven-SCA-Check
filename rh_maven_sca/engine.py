@@ -40,6 +40,7 @@ POLL_SECONDS = 0.5
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
 HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
+RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 RE_HISTORY_TS = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
     re.IGNORECASE,
@@ -806,6 +807,17 @@ def _validate_plan_filters(filters: Any, path: Path) -> None:
         raise PlanError(f"filters.cve_filter in {path} must be a list of CVE IDs")
 
 
+def _plan_identity_error(item: dict[str, Any]) -> str:
+    app_guid, component_id, cve_name = item.get("app_guid"), item.get("component_id"), item.get("cve_name")
+    if not isinstance(app_guid, str) or not RE_UUID.match(app_guid.strip()):
+        return f"app_guid must be an application GUID, got {repr(app_guid)[:80]}"
+    if not isinstance(component_id, str) or not component_id.strip():
+        return f"component_id must be a non-empty string, got {repr(component_id)[:80]}"
+    if not isinstance(cve_name, str) or not cve_name.strip().upper().startswith("CVE-"):
+        return f"cve_name must be a CVE id, got {repr(cve_name)[:80]}"
+    return ""
+
+
 def load_plan(path: Path) -> dict[str, Any]:
     raw = read_json(path)
     if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
@@ -815,6 +827,9 @@ def load_plan(path: Path) -> dict[str, Any]:
             raise PlanError(f"actions[{index}] in {path} is not an object")
         if "skip" in item and not isinstance(item["skip"], bool):
             raise PlanError(f"actions[{index}].skip in {path} must be true or false, got {item['skip']!r}")
+        problem = _plan_identity_error(item)
+        if problem:
+            raise PlanError(f"actions[{index}].{problem} in {path}")
     action = raw.get("mitigation_action")
     if action is not None and not isinstance(action, str):
         raise PlanError(f"mitigation_action in {path} must be a string")

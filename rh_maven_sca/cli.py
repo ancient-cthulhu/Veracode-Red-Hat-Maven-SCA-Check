@@ -4,7 +4,6 @@ import argparse
 import codecs
 import math
 import os
-import re
 import ssl
 import sys
 from dataclasses import dataclass, field
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .engine import (
+    RE_UUID,
     LedgerError,
     OutputPathError,
     RedHatMavenScaTriager,
@@ -39,10 +39,6 @@ from .veracode_client import (
 VALID_MODES = ("dry-run", "comment", "propose", "approve", "propose-and-approve")
 VALID_MITIGATION_ACTIONS = ("FP", "BYENV", "BYDESIGN", "ACCEPTRISK")
 CACHE_DIR_NAME = "veracode-rh-maven-sca"
-RE_UUID = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 
 
 class UsageError(ValueError):
