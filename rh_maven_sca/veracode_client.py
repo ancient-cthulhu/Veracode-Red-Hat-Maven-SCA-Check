@@ -203,6 +203,34 @@ def _signing_error(api_key_id: str, api_key_secret: str) -> str:
     )
 
 
+def _duration(seconds: float) -> str:
+    if seconds >= 5400:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds >= 90:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{seconds:.0f} seconds"
+
+
+def _clock_hint(date_header: Optional[str]) -> str:
+    generic = "HMAC signatures expire after a few minutes, so also check that this computer's clock is correct"
+    try:
+        server_time = email.utils.parsedate_to_datetime(date_header or "")
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return generic
+    if server_time is None:
+        return generic
+    if server_time.tzinfo is None:
+        server_time = server_time.replace(tzinfo=dt.timezone.utc)
+    skew = (dt.datetime.now(dt.timezone.utc) - server_time).total_seconds()
+    if abs(skew) < 60:
+        return generic
+    direction = "ahead of" if skew > 0 else "behind"
+    return (
+        f"this computer's clock is {_duration(abs(skew))} {direction} the Veracode server's clock and HMAC "
+        "signatures expire after a few minutes: correct the clock and retry"
+    )
+
+
 def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
     api_id = (
         os.environ.get("VERACODE_API_KEY_ID")
@@ -386,10 +414,10 @@ class VeracodeClient:
             if status == 403 and allow_403:
                 return None
             if status in (401, 403):
-                raise VeracodeAuthError(
-                    f"HTTP {status} on {method} {path}: {resp.text[:400]}",
-                    status_code=status,
-                )
+                detail = f"HTTP {status} on {method} {path}: {resp.text[:400]}"
+                if status == 401:
+                    detail = f"{detail}; {_clock_hint(resp.headers.get('Date'))}"
+                raise VeracodeAuthError(detail, status_code=status)
             if status == 404 and allow_404:
                 return None
             if status in RETRYABLE_STATUS:
