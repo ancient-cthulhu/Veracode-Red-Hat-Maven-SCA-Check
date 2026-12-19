@@ -372,7 +372,10 @@ class VeracodeClient:
     @staticmethod
     def _decode(resp: requests.Response, method: str, path: str, is_write: bool = False) -> dict[str, Any]:
         if not resp.content:
-            return {}
+            if is_write:
+                return {}
+            raise VeracodeApiError(f"Empty response (HTTP {resp.status_code}) on {method} {path}",
+                                   status_code=resp.status_code)
         error_cls = VeracodeWriteUnknownError if is_write else VeracodeApiError
         unknown = "; the write may have been applied" if is_write else ""
         try:
