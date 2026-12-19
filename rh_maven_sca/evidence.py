@@ -229,9 +229,10 @@ class DiskJsonCache:
 
     def read_record(self, namespace: str, key: str) -> Optional[dict[str, Any]]:
         mem_key = f"{namespace}:{key}"
-        with self._lock:
-            if mem_key in self._mem:
-                return dict(self._mem[mem_key])
+        if self.root is None:
+            with self._lock:
+                held = self._mem.get(mem_key)
+            return dict(held) if held is not None else None
         path = self._file_for(namespace, key)
         if path is None or not path.is_file():
             return None
@@ -241,14 +242,14 @@ class DiskJsonCache:
             return None
         if not isinstance(record, dict) or "body" not in record:
             return None
-        with self._lock:
-            self._mem[mem_key] = record
-        return dict(record)
+        return record
 
     def write_record(self, namespace: str, key: str, record: dict[str, Any]) -> None:
         mem_key = f"{namespace}:{key}"
-        with self._lock:
-            self._mem[mem_key] = record
+        if self.root is None:
+            with self._lock:
+                self._mem[mem_key] = record
+            return
         path = self._file_for(namespace, key)
         if path is None:
             return
@@ -543,7 +544,7 @@ class EvidenceResolver:
         self._thread_local = threading.local()
         self._state_lock = threading.Lock()
         self._run_memo: dict[str, tuple[bool, Any]] = {}
-        self._doc_index: dict[str, VexDocument] = {}
+        self._doc_index: dict[str, Optional[VexDocument]] = {}
         self._host_failures: dict[str, int] = {}
         self.stop_event = threading.Event()
 
@@ -665,8 +666,9 @@ class EvidenceResolver:
         revalidate: bool,
         method: str = "GET",
         body: Optional[dict[str, Any]] = None,
+        memo: bool = True,
     ) -> Optional[Any]:
-        memo_key = f"{namespace}:{key}"
+        memo_key = f"{namespace}:{key}" if memo else ""
         with self._state_lock:
             if memo_key in self._run_memo:
                 return self._run_memo[memo_key][1]
@@ -714,24 +716,25 @@ class EvidenceResolver:
             return self._remember(memo_key, data)
 
     def _remember(self, memo_key: str, data: Any) -> Any:
-        with self._state_lock:
-            self._run_memo[memo_key] = (data is not None, data)
+        if memo_key:
+            with self._state_lock:
+                self._run_memo[memo_key] = (data is not None, data)
         return data
 
     def _vex_document(self, source: str, namespace: str, template: str, ctx: _Context, statuses: Iterable[str]) -> tuple[Optional[VexDocument], str]:
         url = template.format(year=ctx.year, cve_lower=ctx.cve.lower())
-        doc = self._fetch(source, namespace, ctx.cve, url, revalidate=True)
-        if doc is None:
-            return None, url
-        if not isinstance(doc, dict):
-            raise EvidenceUnavailable(source, url, "document is not a JSON object")
-        with self._state_lock:
-            cached = self._doc_index.get(url)
-        if cached is None:
-            cached = index_vex_document(doc, ctx.cve, source, url, statuses)
+        with self.cache.lock_for(f"index_{namespace}", ctx.cve):
             with self._state_lock:
-                self._doc_index[url] = cached
-        return cached, url
+                if url in self._doc_index:
+                    return self._doc_index[url], url
+            doc = self._fetch(source, namespace, ctx.cve, url, revalidate=True, memo=False)
+            if doc is not None and not isinstance(doc, dict):
+                raise EvidenceUnavailable(source, url, "document is not a JSON object")
+            indexed = None if doc is None else index_vex_document(doc, ctx.cve, source, url, statuses)
+            del doc
+            with self._state_lock:
+                self._doc_index[url] = indexed
+            return indexed, url
 
     def fetch_redhat_vex(self, cve_name: str) -> tuple[Optional[dict[str, Any]], str]:
         match = RE_CVE.match((cve_name or "").strip())
@@ -739,7 +742,7 @@ class EvidenceResolver:
             return None, ""
         cve = cve_name.strip().upper()
         url = RH_VEX_FEED_URL_TEMPLATE.format(year=match.group(1), cve_lower=cve.lower())
-        data = self._fetch(SOURCE_VEX_FEED, "rh_vex_feed", cve, url, revalidate=True)
+        data = self._fetch(SOURCE_VEX_FEED, "rh_vex_feed", cve, url, revalidate=True, memo=False)
         return (data if isinstance(data, dict) else None), url
 
     def query_osv(self, group_id: str, artifact_id: str, version: str) -> Optional[list[dict[str, Any]]]:
