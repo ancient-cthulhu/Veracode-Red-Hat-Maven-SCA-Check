@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -37,6 +38,7 @@ EVALUATION_ERROR = "EVALUATION_ERROR"
 ALWAYS_REPORTED = frozenset({EVIDENCE_UNAVAILABLE, EVALUATION_ERROR})
 MAX_CONSECUTIVE_POST_FAILURES = 5
 POLL_SECONDS = 0.5
+REPLACE_ATTEMPTS = 5
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
 HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
@@ -708,7 +710,7 @@ def atomic_write_csv(
                 writer.writerow(
                     {k: neutralize_csv_cell(row.get(k, ""), raw_cells=raw_cells) for k in fieldnames}
                 )
-        os.replace(tmp_path, path)
+        _replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
             try:
@@ -718,6 +720,17 @@ def atomic_write_csv(
         raise
 
 
+def _replace(src: Path, dst: Path) -> None:
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= REPLACE_ATTEMPTS:
+                raise
+            time.sleep(0.05 * 2 ** attempt)
+
+
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -725,7 +738,7 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+        _replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
             try:
