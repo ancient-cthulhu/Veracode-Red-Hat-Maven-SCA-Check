@@ -169,6 +169,10 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _name_queries(name: str) -> list[str]:
     encoded = quote(name, safe="")
     return [name] if encoded == name else [name, encoded]
@@ -493,13 +497,17 @@ class VeracodeClient:
         items: list[dict[str, Any]] = []
         expected_total = 0
         seen_pages: set[str] = set()
+        seen_items: set[str] = set()
 
         while page < MAX_PAGES:
             query["page"] = page
             payload = self._request("GET", path, params=query, allow_404=allow_404)
             if payload is None:
                 return [], 0, True
-            page_info = payload.get("page") or {}
+            page_info = payload.get("page")
+            embedded = payload.get("_embedded")
+            if page == 0 and not isinstance(page_info, dict) and not isinstance(embedded, dict):
+                raise VeracodeApiError(f"Response on {path} has neither a 'page' nor an '_embedded' block")
             if not isinstance(page_info, dict):
                 page_info = {}
             if page == 0:
@@ -508,20 +516,43 @@ class VeracodeClient:
                 raise VeracodeApiError(
                     f"Pagination returned page {page_info.get('number')} when page {page} was requested on {path}"
                 )
-            batch = (payload.get("_embedded") or {}).get(embedded_key) or []
+            batch = (embedded if isinstance(embedded, dict) else {}).get(embedded_key) or []
+            if not isinstance(batch, list):
+                raise VeracodeApiError(f"Response on {path} has a non-list _embedded.{embedded_key}")
             if not batch:
                 break
-            signature = hashlib.sha256(json.dumps(batch, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+            signature = _digest(batch)
             if signature in seen_pages:
                 raise VeracodeApiError(f"Pagination returned a repeated page (page {page}) on {path}")
             seen_pages.add(signature)
-            items.extend(batch)
+            for item in batch:
+                key = _digest(item)
+                if isinstance(item, dict) and key not in seen_items:
+                    seen_items.add(key)
+                    items.append(item)
             total_pages = _as_int(page_info.get("total_pages"), 1)
             if page + 1 >= total_pages or total_pages == 0:
                 break
             page += 1
 
         return items, expected_total, False
+
+    def _get_all(
+        self,
+        path: str,
+        embedded_key: str,
+        params: Optional[dict[str, Any]] = None,
+        page_size: int = 500,
+        allow_404: bool = False,
+    ) -> list[dict[str, Any]]:
+        items, expected, _ = self._get_paginated(path, embedded_key, params=params, page_size=page_size,
+                                                 allow_404=allow_404)
+        if len(items) != expected:
+            raise VeracodeApiError(
+                f"{path} returned {len(items)} distinct {embedded_key} but reported {expected}; "
+                "the list changed while it was read, re-run"
+            )
+        return items
 
     def get_application(self, app_guid: str) -> dict[str, Any]:
         payload = self._request("GET", f"/appsec/v1/applications/{app_guid}")
@@ -543,7 +574,7 @@ class VeracodeClient:
                 for query_name in _name_queries(original_name):
                     if matched:
                         break
-                    apps, _, _ = self._get_paginated(
+                    apps = self._get_all(
                         "/appsec/v1/applications",
                         "applications",
                         params={"name": query_name},
@@ -557,7 +588,7 @@ class VeracodeClient:
                             matched = True
             result = list(found.values())
         else:
-            result, _, _ = self._get_paginated(
+            result = self._get_all(
                 "/appsec/v1/applications",
                 "applications",
                 page_size=page_size,
@@ -569,13 +600,12 @@ class VeracodeClient:
         return result
 
     def list_sandboxes(self, app_guid: str, page_size: int = 500) -> list[dict[str, Any]]:
-        sandboxes, _, _ = self._get_paginated(
+        return self._get_all(
             f"/appsec/v1/applications/{app_guid}/sandboxes",
             "sandboxes",
             page_size=page_size,
             allow_404=True,
         )
-        return sandboxes
 
     def list_sca_findings(
         self,
