@@ -397,7 +397,6 @@ class VeracodeClient:
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
         allow_404: bool = False,
-        allow_403: bool = False,
     ) -> Optional[dict[str, Any]]:
         url = f"{self.base_url}{path}"
         headers = {"Content-Type": "application/json"} if json_body is not None else None
@@ -432,8 +431,6 @@ class VeracodeClient:
                 raise VeracodeApiError(f"Request failed calling {path}: {last_error}") from exc
 
             status = resp.status_code
-            if status == 403 and allow_403:
-                return None
             if status in (401, 403):
                 detail = f"HTTP {status} on {method} {path}: {resp.text[:400]}"
                 if status == 401:
@@ -634,7 +631,6 @@ class VeracodeClient:
             f"/srcclr/sbom/v1/targets/{app_guid}/cyclonedx",
             params={"type": "application", "vulnerability": "false"},
             allow_404=True,
-            allow_403=True,
         )
 
     def get_sca_annotations(self, app_guid: str) -> dict[str, list[dict[str, Any]]]:

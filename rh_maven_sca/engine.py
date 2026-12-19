@@ -38,7 +38,7 @@ ALWAYS_REPORTED = frozenset({EVIDENCE_UNAVAILABLE, EVALUATION_ERROR})
 MAX_CONSECUTIVE_POST_FAILURES = 5
 POLL_SECONDS = 0.5
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
-HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED"})
+HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
 RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 RE_HISTORY_TS = re.compile(
@@ -277,6 +277,7 @@ class _AppContext:
     annotations: dict[tuple[str, str], ExistingAnnotationState]
     annotations_failed: bool
     policy_keys: set[tuple[str, str]]
+    sbom_failed: bool = False
 
 
 @dataclass
@@ -1104,13 +1105,28 @@ class RedHatMavenScaTriager:
         recon_rows.append(_recon_row(app_name, app_guid, "SCA_ANNOTATIONS_FETCH", "FAILED", detail))
         return {}, True
 
-    def _fetch_sbom(self, app_guid: str) -> Optional[dict[str, Any]]:
+    def _fetch_sbom(
+        self, app_guid: str, app_name: str, recon_rows: list[ReconciliationRow]
+    ) -> tuple[Optional[dict[str, Any]], bool]:
         if not self.config.use_sbom or not hasattr(self.veracode, "get_application_sbom_cyclonedx"):
-            return None
+            return None, False
         try:
-            return self.veracode.get_application_sbom_cyclonedx(app_guid)
-        except VeracodeApiError:
-            return None
+            sbom = self.veracode.get_application_sbom_cyclonedx(app_guid)
+        except VeracodeAuthError as exc:
+            if exc.status_code != 403:
+                raise
+            recon_rows.append(_recon_row(app_name, app_guid, "SBOM", "NO_SBOM",
+                                         f"Products detected from findings only, no SBOM access: {exc}"))
+            return None, False
+        except VeracodeApiError as exc:
+            detail = str(exc)
+        else:
+            if not isinstance(sbom, dict) or isinstance(sbom.get("components", []), list):
+                return sbom, False
+            detail = "SBOM 'components' is not a list"
+        recon_rows.append(_recon_row(app_name, app_guid, "SBOM", "FAILED",
+                                     f"{detail}; matched findings of this application are not written"))
+        return None, True
 
     def _fetch_context_findings(
         self,
@@ -1166,6 +1182,8 @@ class RedHatMavenScaTriager:
         existing: ExistingAnnotationState,
         resolution_status: str,
     ) -> tuple[str, str]:
+        if decision.matched and app_ctx.sbom_failed:
+            return "NONE", "SBOM_FETCH_FAILED"
         if decision.matched and app_ctx.annotations_failed and self.config.mode != "dry-run":
             return "NONE", "ANNOTATIONS_FETCH_FAILED"
         if decision.matched and ctx_name != "POLICY" and key not in app_ctx.policy_keys:
@@ -1336,7 +1354,7 @@ class RedHatMavenScaTriager:
         self._check_stop()
         contexts = self._list_contexts(app_guid, app_name, recon_rows)
         annotations, annotations_failed = self._fetch_annotations(app_guid, app_name, recon_rows)
-        sbom = self._fetch_sbom(app_guid)
+        sbom, sbom_failed = self._fetch_sbom(app_guid, app_name, recon_rows)
         context_findings = self._fetch_context_findings(app_guid, app_name, contexts, recon_rows)
         all_findings = [f for _, items, _, _ in context_findings for f in items]
         detected_cpes, has_rh_artifacts, quarkus_detected = detect_app_redhat_products(
@@ -1353,6 +1371,7 @@ class RedHatMavenScaTriager:
             annotations=annotations,
             annotations_failed=annotations_failed,
             policy_keys={_finding_key(f) for ctx, items, _, _ in context_findings if ctx == "POLICY" for f in items},
+            sbom_failed=sbom_failed,
         )
         rows: list[EvaluatedFindingRow] = []
         for ctx_name, findings, expected, saw_404 in context_findings:
