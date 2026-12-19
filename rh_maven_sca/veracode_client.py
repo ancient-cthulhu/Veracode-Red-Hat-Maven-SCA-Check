@@ -366,20 +366,22 @@ class VeracodeClient:
         return retry_after
 
     @staticmethod
-    def _decode(resp: requests.Response, method: str, path: str) -> dict[str, Any]:
+    def _decode(resp: requests.Response, method: str, path: str, is_write: bool = False) -> dict[str, Any]:
         if not resp.content:
             return {}
+        error_cls = VeracodeWriteUnknownError if is_write else VeracodeApiError
+        unknown = "; the write may have been applied" if is_write else ""
         try:
             payload = resp.json()
         except ValueError as exc:
             ctype = resp.headers.get("Content-Type", "unknown")
-            raise VeracodeApiError(
-                f"Non-JSON response (HTTP {resp.status_code}, Content-Type {ctype}) on {method} {path}",
+            raise error_cls(
+                f"Non-JSON response (HTTP {resp.status_code}, Content-Type {ctype}) on {method} {path}{unknown}",
                 status_code=resp.status_code,
             ) from exc
         if not isinstance(payload, dict):
-            raise VeracodeApiError(
-                f"Unexpected JSON {type(payload).__name__} (expected an object) on {method} {path}",
+            raise error_cls(
+                f"Unexpected JSON {type(payload).__name__} (expected an object) on {method} {path}{unknown}",
                 status_code=resp.status_code,
             )
         return payload
@@ -410,6 +412,7 @@ class VeracodeClient:
                     headers=headers,
                     timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
                     verify=self.verify,
+                    allow_redirects=not is_write,
                 )
             except VeracodeAPISigningException:
                 raise VeracodeAuthError(_signing_error(self._api_key_id, self._api_key_secret)) from None
@@ -455,7 +458,16 @@ class VeracodeClient:
                     f"HTTP {status} on {method} {path}: {resp.text[:500]}",
                     status_code=status,
                 )
-            return self._decode(resp, method, path)
+            if status >= 300:
+                target = (resp.headers.get("Location") or "no Location header")[:200]
+                if is_write:
+                    raise VeracodeWriteUnknownError(
+                        f"HTTP {status} redirect ({target}) on {method} {path} was not followed; "
+                        "the write may have been applied",
+                        status_code=status,
+                    )
+                raise VeracodeApiError(f"HTTP {status} redirect ({target}) on {method} {path}", status_code=status)
+            return self._decode(resp, method, path, is_write)
 
         raise VeracodeApiError(f"Request failed on {method} {path}: {last_error}")
 
