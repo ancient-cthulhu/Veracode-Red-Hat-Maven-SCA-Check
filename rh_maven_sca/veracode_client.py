@@ -21,7 +21,7 @@ from veracode_api_signing.exceptions import VeracodeAPISigningException, Veracod
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 from veracode_api_signing.regions import get_region_for_api_credential
 
-from .textfile import read_text
+from .textfile import JSON_HOOKS, read_text
 
 REGION_API_BASES: dict[str, str] = {
     "e": "https://api.veracode.eu",
@@ -376,8 +376,8 @@ class VeracodeClient:
         error_cls = VeracodeWriteUnknownError if is_write else VeracodeApiError
         unknown = "; the write may have been applied" if is_write else ""
         try:
-            payload = resp.json()
-        except ValueError as exc:
+            payload = resp.json(**JSON_HOOKS)
+        except (ValueError, RecursionError) as exc:
             ctype = resp.headers.get("Content-Type", "unknown")
             raise error_cls(
                 f"Non-JSON response (HTTP {resp.status_code}, Content-Type {ctype}) on {method} {path}{unknown}",
