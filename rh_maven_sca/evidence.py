@@ -66,6 +66,7 @@ PAUSE_SLICE = 0.25
 OSV_MAX_PAGES = 20
 
 RE_CVE = re.compile(r"^CVE-(\d{4})-\d+$", re.IGNORECASE)
+RE_OSV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
 RE_PURL_MAVEN = re.compile(
     r"^pkg:maven/(?P<group>[^/@?]+)/(?P<artifact>[^/@?]+)(?:@(?P<version>[^?#]+))?(?:\?(?P<query>[^#]*))?",
     re.IGNORECASE,
@@ -759,6 +760,8 @@ class EvidenceResolver:
         return [v for v in data.get("vulns") or [] if isinstance(v, dict)]
 
     def fetch_osv_vuln(self, vuln_id: str) -> Optional[dict[str, Any]]:
+        if not RE_OSV_ID.fullmatch(vuln_id or ""):
+            return None
         url = OSV_VULN_URL_TEMPLATE.format(vuln_id=vuln_id)
         data = self._fetch(SOURCE_OSV, "osv_vuln", vuln_id, url, revalidate=False)
         return data if isinstance(data, dict) else None
