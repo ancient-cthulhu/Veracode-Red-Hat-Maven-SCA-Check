@@ -35,6 +35,7 @@ REGION_NAME_BASES: dict[str, str] = {
 }
 PRINCIPAL_PATH = "/api/authn/v2/principal"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+USER_AGENT = "Veracode-RedHat-Maven-SCA/1.0"
 
 SCA_INVALID_PARAMS = frozenset({
     "include_annot",
@@ -328,7 +329,7 @@ class VeracodeClient:
             )
             sess.headers.update({
                 "Accept": "application/json",
-                "User-Agent": "Veracode-RedHat-Maven-SCA/1.0",
+                "User-Agent": USER_AGENT,
             })
             self._thread_local.session = sess
         return sess

@@ -28,7 +28,7 @@ from .parser import (
     split_redhat_version,
     veracode_version_candidates,
 )
-from .veracode_client import RunInterrupted, parse_retry_after
+from .veracode_client import USER_AGENT, RunInterrupted, parse_retry_after
 
 RH_VEX_FEED_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex-feed/{year}/{cve_lower}.json"
 RH_VEX_LEGACY_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex/{year}/{cve_lower}.json"
@@ -569,7 +569,7 @@ class EvidenceResolver:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            sess.headers.setdefault("User-Agent", "Veracode-RedHat-Maven-SCA/1.0")
+            sess.headers["User-Agent"] = USER_AGENT
             self._thread_local.session = sess
         return sess
 
