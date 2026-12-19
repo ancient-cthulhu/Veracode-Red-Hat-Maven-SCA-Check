@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
@@ -34,6 +34,7 @@ REGION_NAME_BASES: dict[str, str] = {
     "global": REGION_API_BASES["g"],
 }
 PRINCIPAL_PATH = "/api/authn/v2/principal"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 SCA_INVALID_PARAMS = frozenset({
     "include_annot",
@@ -263,12 +264,24 @@ def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
     )
 
 
+def _checked_base(base: str, source: str) -> str:
+    value = base.strip().rstrip("/")
+    parts = urlsplit(value)
+    host = parts.hostname or ""
+    secure = parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK_HOSTS)
+    if not secure or not host or parts.query or parts.fragment:
+        raise VeracodeRegionError(
+            f"{source} must be an https:// URL such as https://api.veracode.com, got {base!r}"
+        )
+    return value
+
+
 def detect_api_base(api_key_id: str, override_base: Optional[str] = None) -> str:
     if override_base:
-        return override_base.rstrip("/")
+        return _checked_base(override_base, "--api-base")
     env_base = os.environ.get("VERACODE_API_BASE", "").strip()
     if env_base:
-        return env_base.rstrip("/")
+        return _checked_base(env_base, "VERACODE_API_BASE")
     try:
         region = get_region_for_api_credential(api_key_id)
     except VeracodeCredentialsError:

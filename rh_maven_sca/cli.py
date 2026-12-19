@@ -5,6 +5,7 @@ import codecs
 import math
 import os
 import re
+import ssl
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,6 +107,16 @@ def _non_blank(text: str) -> str:
     return value
 
 
+def _app_guid(text: str) -> str:
+    value = text.strip()
+    if not RE_UUID.match(value):
+        raise argparse.ArgumentTypeError(
+            f"expected an application GUID such as 3fa85f64-5717-4562-b3fc-2c963f66afa6, got {text!r} "
+            "(use --app-name for application profile names)"
+        )
+    return value
+
+
 def _product_cpe(text: str) -> str:
     value = text.strip().lower()
     stream = parse_product_cpe(value)
@@ -161,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     app_grp.add_argument(
         "--app-guid",
-        type=_non_blank,
+        type=_app_guid,
         help="Single Veracode application GUID.",
     )
     app_grp.add_argument(
@@ -504,11 +515,40 @@ def _read_plan(args: argparse.Namespace, config: RunConfig) -> Optional[Path]:
     return path
 
 
+def _check_cache_dir(cache_dir: Path) -> Path:
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UsageError(f"--cache-dir {cache_dir} cannot be used as a directory: {exc.strerror or exc}") from exc
+    return cache_dir
+
+
+def _check_ca_bundle(ca_cert: Optional[str]) -> None:
+    label, path = "--ca-cert", (ca_cert or "").strip()
+    if not path:
+        for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            if os.environ.get(name):
+                label, path = name, os.environ[name]
+                break
+    if not path or os.path.isdir(path):
+        return
+    if not os.path.isfile(path):
+        raise UsageError(f"{label} {path} does not exist; point it to the CA bundle (.pem) file")
+    try:
+        ssl.create_default_context().load_verify_locations(cafile=path)
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise UsageError(
+            f"{label} {path} has no usable PEM certificate ({exc}); export the CA certificate as "
+            "Base-64 encoded X.509 (PEM)"
+        ) from exc
+
+
 def prepare(args: argparse.Namespace) -> Prepared:
     if args.mode == "propose-and-approve" and args.max_mutations is not None and args.max_mutations < 2:
         raise UsageError("--mode propose-and-approve sends 2 writes per finding; use --max-mutations 2 or more")
+    _check_ca_bundle(args.ca_cert)
     file_guids, file_names = _read_apps_file(args)
-    cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else default_cache_dir()
+    cache_dir = _check_cache_dir(Path(args.cache_dir).resolve() if args.cache_dir else default_cache_dir())
     config = _build_config(args, cache_dir)
     from_plan = _read_plan(args, config)
     output_csv, plan_json, recon_csv = _resolve_output_paths(args, from_plan)
