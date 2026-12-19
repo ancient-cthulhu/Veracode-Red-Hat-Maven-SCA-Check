@@ -388,9 +388,11 @@ def _labels_by_product(items: Iterable[Any], key: str, category: Optional[str] =
 def index_vex_document(doc: dict[str, Any], cve: str, source: str, url: str, statuses: Iterable[str]) -> VexDocument:
     lookup = _product_lookup(doc)
     entries: list[VexEntry] = []
+    described = False
     for vuln in doc.get("vulnerabilities") or []:
         if not isinstance(vuln, dict) or str(vuln.get("cve") or "").strip().upper() != cve:
             continue
+        described = True
         flags = _labels_by_product(vuln.get("flags") or [], "label")
         fixes = _labels_by_product(vuln.get("remediations") or [], "url", category="vendor_fix")
         product_status = vuln.get("product_status") or {}
@@ -418,6 +420,8 @@ def index_vex_document(doc: dict[str, Any], cve: str, source: str, url: str, sta
                         url=url,
                     )
                 )
+    if not described:
+        raise EvidenceUnavailable(source, url, f"the document has no vulnerabilities entry for {cve}")
     return VexDocument(source=source, url=url, entries=entries)
 
 
