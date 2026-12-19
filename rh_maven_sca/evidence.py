@@ -28,6 +28,7 @@ from .parser import (
     split_redhat_version,
     veracode_version_candidates,
 )
+from .textfile import read_json
 from .veracode_client import USER_AGENT, RunInterrupted, parse_retry_after
 
 RH_VEX_FEED_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex-feed/{year}/{cve_lower}.json"
@@ -136,7 +137,7 @@ class RuleBook:
     def from_file(cls, path: Optional[str]) -> "RuleBook":
         if not path:
             return cls()
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = read_json(path)
         return cls.from_dict(raw)
 
     @classmethod

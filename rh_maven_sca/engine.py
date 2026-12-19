@@ -21,6 +21,7 @@ from .parser import (
     is_redhat_version,
     parse_maven_artifact,
 )
+from .textfile import read_json
 from .veracode_client import (
     RunInterrupted,
     VeracodeApiError,
@@ -304,8 +305,8 @@ class CommentLedger:
         self.write_error = ""
         if self.path is not None and self.path.exists():
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raw = read_json(self.path)
+            except (OSError, ValueError) as exc:
                 raise LedgerError(f"comment ledger {self.path} is unreadable: {exc}") from exc
             if not isinstance(raw, list):
                 raise LedgerError(f"comment ledger {self.path} is not a JSON list")
@@ -806,7 +807,7 @@ def _validate_plan_filters(filters: Any, path: Path) -> None:
 
 
 def load_plan(path: Path) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = read_json(path)
     if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
         raise PlanError(f"invalid plan structure in {path}: expected an object with an 'actions' list")
     for index, item in enumerate(raw["actions"]):

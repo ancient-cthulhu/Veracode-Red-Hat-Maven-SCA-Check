@@ -44,3 +44,7 @@ def loads_json(text: str) -> Any:
         return json.loads(text, **JSON_HOOKS)
     except RecursionError:
         raise ValueError("JSON is nested too deeply") from None
+
+
+def read_json(path: Union[str, Path]) -> Any:
+    return loads_json(read_text(path))
