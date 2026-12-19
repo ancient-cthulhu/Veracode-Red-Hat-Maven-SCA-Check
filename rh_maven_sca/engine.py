@@ -328,12 +328,20 @@ class CommentLedger:
         with self._lock:
             return self._encode(app_guid, component_id, cve_name) in self._keys
 
+    def _stored_keys(self) -> set[str]:
+        try:
+            raw = read_json(self.path) if self.path is not None else []
+        except (OSError, ValueError):
+            return set()
+        return {str(x) for x in raw} if isinstance(raw, list) else set()
+
     def record_commented(self, app_guid: str, component_id: str, cve_name: str) -> None:
         with self._lock:
             self._keys.add(self._encode(app_guid, component_id, cve_name))
-            snapshot = sorted(self._keys)
             if self.path is None:
                 return
+            self._keys |= self._stored_keys()
+            snapshot = sorted(self._keys)
             try:
                 atomic_write_json(self.path, snapshot)
             except OSError as exc:
