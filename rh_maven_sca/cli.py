@@ -768,10 +768,25 @@ def _plan_filters_from_args(args: argparse.Namespace, prepared: Prepared) -> dic
     return filters
 
 
+def _plan_apps_missing(args: argparse.Namespace, prepared: Prepared, plan: dict[str, Any]) -> list[str]:
+    guids: set[str] = set()
+    names: set[str] = set()
+    for item in plan["actions"]:
+        guid = str(item.get("app_guid") or "").strip()
+        guids.add(guid.lower())
+        names.add((str(item.get("app_name") or "").strip() or guid).lower())
+    requested_guids = [args.app_guid] if args.app_guid else list(prepared.file_guids)
+    requested_names = list(args.app_name or prepared.file_names)
+    return [g for g in requested_guids if g.lower() not in guids] + [n for n in requested_names if n.lower() not in names]
+
+
 def _execute(
     args: argparse.Namespace, prepared: Prepared, client: VeracodeClient, base_url: str, triager: RedHatMavenScaTriager
 ) -> Union[str, tuple[RunSummary, list[str]]]:
     if prepared.from_plan is not None:
+        missing = _plan_apps_missing(args, prepared, load_plan(prepared.from_plan))
+        if missing:
+            print(f"Warning: requested application(s) not found in the plan: {', '.join(missing)}", file=sys.stderr)
         _print_header(args, prepared, base_url, None)
         summary, _, _ = triager.run_from_plan(
             input_plan_path=prepared.from_plan,
@@ -780,7 +795,7 @@ def _execute(
             recon_csv=prepared.recon_csv,
             **_plan_filters_from_args(args, prepared),
         )
-        return summary, []
+        return summary, missing
     try:
         applications, missing = select_applications(client, args, prepared)
     except VeracodeApiError as exc:
