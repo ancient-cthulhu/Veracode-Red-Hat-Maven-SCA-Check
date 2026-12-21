@@ -1075,7 +1075,7 @@ class EvidenceResolver:
         if not evidence:
             return None
         group, vuln = evidence[0]
-        return self._osv_decision(ctx, group, vuln)
+        return self._osv_decision(ctx, group, vuln, groups)
 
     def _redhat_needed_newer_build(self, ctx: _Context) -> bool:
         jar = ctx.jar_rh
@@ -1134,14 +1134,19 @@ class EvidenceResolver:
                 return "veracode_affected", hit
         return None
 
-    def _osv_decision(self, ctx: _Context, group: str, vuln: dict[str, Any]) -> EvidenceDecision:
+    def _osv_decision(self, ctx: _Context, group: str, vuln: dict[str, Any], groups: list[str]) -> EvidenceDecision:
         parsed = ctx.parsed
         package = f"{group}:{parsed.artifact_id}"
         vuln_id = str(vuln.get("id") or ctx.cve)
         fixed = _osv_fixed_version(vuln, package, parsed.upstream_version)
-        blockers = [e for e in ctx.matching(AFFECTED_STATUSES, group=group) if ctx.overlaps_app_stream(e)]
+        blockers: list[VexEntry] = []
+        for candidate in [group] + [g for g in groups if g != group]:
+            for entry in ctx.matching(AFFECTED_STATUSES, group=candidate):
+                if ctx.overlaps_app_stream(entry) and entry not in blockers:
+                    blockers.append(entry)
         if blockers:
             entry = _pick(ctx, blockers)
+            listed = f"{entry.group}:{parsed.artifact_id}" if entry.group else package
             return EvidenceDecision(
                 matched=False,
                 classification=CONFLICT_AFFECTED_IN_VEX,
@@ -1149,7 +1154,7 @@ class EvidenceResolver:
                 reason_summary=(
                     f"OSV {vuln_id} says {package} {ctx.veracode_version} is affected and the JAR's upstream "
                     f"{parsed.upstream_version} is not, but Red Hat lists {entry.product_label} as {entry.status} for "
-                    f"{package}; manual review required"
+                    f"{listed}; manual review required"
                 ),
                 vex_status=entry.status,
                 vex_cpe=entry.product_cpe,
