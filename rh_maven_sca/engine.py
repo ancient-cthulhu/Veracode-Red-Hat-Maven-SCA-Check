@@ -24,8 +24,8 @@ from .parser import (
 )
 from .textfile import read_json
 from .veracode_client import (
-    RunInterrupted,
     RE_UUID,
+    RunInterrupted,
     VeracodeApiError,
     VeracodeAuthError,
     VeracodeClient,
