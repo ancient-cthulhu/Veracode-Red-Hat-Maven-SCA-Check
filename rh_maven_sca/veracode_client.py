@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import ssl
 import string
 import threading
@@ -36,6 +37,7 @@ REGION_NAME_BASES: dict[str, str] = {
 PRINCIPAL_PATH = "/api/authn/v2/principal"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 USER_AGENT = "Veracode-RedHat-Maven-SCA/1.0"
+RE_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
 
 SCA_INVALID_PARAMS = frozenset({
     "include_annot",
@@ -176,6 +178,12 @@ def _digest(value: Any) -> str:
 def _name_queries(name: str) -> list[str]:
     encoded = quote(name, safe="")
     return [name] if encoded == name else [name, encoded]
+
+
+def _app(app_guid: Any) -> str:
+    if not isinstance(app_guid, str) or not RE_UUID.match(app_guid):
+        raise VeracodeApiError(f"Invalid application GUID {repr(app_guid)[:80]}; not used in a request URL")
+    return app_guid
 
 
 def _credentials_file_error(exc: BaseException) -> str:
@@ -555,7 +563,7 @@ class VeracodeClient:
         return items
 
     def get_application(self, app_guid: str) -> dict[str, Any]:
-        payload = self._request("GET", f"/appsec/v1/applications/{app_guid}")
+        payload = self._request("GET", f"/appsec/v1/applications/{_app(app_guid)}")
         if not payload:
             raise VeracodeApiError(f"Application not found: {app_guid}", status_code=404)
         return payload
@@ -601,7 +609,7 @@ class VeracodeClient:
 
     def list_sandboxes(self, app_guid: str, page_size: int = 500) -> list[dict[str, Any]]:
         return self._get_all(
-            f"/appsec/v1/applications/{app_guid}/sandboxes",
+            f"/appsec/v1/applications/{_app(app_guid)}/sandboxes",
             "sandboxes",
             page_size=page_size,
             allow_404=True,
@@ -621,7 +629,7 @@ class VeracodeClient:
             params["severity_gte"] = severity_gte
         params = {k: v for k, v in params.items() if k not in SCA_INVALID_PARAMS}
         return self._get_paginated(
-            f"/appsec/v2/applications/{app_guid}/findings",
+            f"/appsec/v2/applications/{_app(app_guid)}/findings",
             "findings",
             params=params,
             page_size=page_size,
@@ -631,7 +639,7 @@ class VeracodeClient:
     def get_application_sbom_cyclonedx(self, app_guid: str) -> Optional[dict[str, Any]]:
         return self._request(
             "GET",
-            f"/srcclr/sbom/v1/targets/{app_guid}/cyclonedx",
+            f"/srcclr/sbom/v1/targets/{_app(app_guid)}/cyclonedx",
             params={"type": "application", "vulnerability": "false"},
             allow_404=True,
         )
@@ -639,7 +647,7 @@ class VeracodeClient:
     def get_sca_annotations(self, app_guid: str) -> dict[str, list[dict[str, Any]]]:
         payload = self._request(
             "GET",
-            f"/srcclr/v3/applications/{app_guid}/sca_annotations",
+            f"/srcclr/v3/applications/{_app(app_guid)}/sca_annotations",
             params={"annotation_type": "VULNERABILITY"},
             allow_404=True,
         )
@@ -666,7 +674,7 @@ class VeracodeClient:
         }
         result = self._request(
             "POST",
-            f"/srcclr/v3/applications/{app_guid}/sca_annotations",
+            f"/srcclr/v3/applications/{_app(app_guid)}/sca_annotations",
             json_body=body,
         )
         return result or {}

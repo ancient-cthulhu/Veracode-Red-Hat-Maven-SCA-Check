@@ -24,6 +24,7 @@ from .parser import (
 )
 from .textfile import read_json
 from .veracode_client import (
+    RE_UUID,
     RunInterrupted,
     VeracodeApiError,
     VeracodeAuthError,
@@ -43,7 +44,6 @@ LEDGER_LOCK_SECONDS = 30.0
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
 HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
-RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 RE_HISTORY_TS = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
     re.IGNORECASE,
@@ -307,7 +307,7 @@ class _FileLock:
         self.path = path
         self._handle: Any = None
 
-    def __enter__(self) -> _FileLock:
+    def __enter__(self) -> None:
         handle = open(self.path, "a+b")
         deadline = time.monotonic() + LEDGER_LOCK_SECONDS
         while True:
@@ -320,9 +320,8 @@ class _FileLock:
                     raise
                 time.sleep(0.01)
         self._handle = handle
-        return self
 
-    def __exit__(self, *exc_info: Any) -> None:
+    def __exit__(self, *exc_info: object) -> None:
         try:
             _lock_first_byte(self._handle, False)
         finally:
