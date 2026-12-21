@@ -474,6 +474,7 @@ class _Context:
     feed: Optional[VexDocument] = None
     feed_url: str = ""
     legacy: Optional[VexDocument] = None
+    legacy_all: Optional[VexDocument] = None
     legacy_url: str = ""
     legacy_loaded: bool = False
     group: Optional[str] = None
@@ -836,9 +837,21 @@ class EvidenceResolver:
         ctx.legacy_loaded = True
         if not self.use_legacy_vex:
             return
-        ctx.legacy, ctx.legacy_url = self._vex_document(
-            SOURCE_VEX_LEGACY, "rh_vex_legacy", RH_VEX_LEGACY_URL_TEMPLATE, ctx, (STATUS_FIXED,)
+        ctx.legacy_all, ctx.legacy_url = self._vex_document(
+            SOURCE_VEX_LEGACY, "rh_vex_legacy", RH_VEX_LEGACY_URL_TEMPLATE, ctx, FEED_STATUSES
         )
+        ctx.legacy = self._fixed_view(ctx.legacy_all)
+
+    def _fixed_view(self, doc: Optional[VexDocument]) -> Optional[VexDocument]:
+        if doc is None:
+            return None
+        key = f"{doc.url}#{STATUS_FIXED}"
+        with self._state_lock:
+            view = self._doc_index.get(key)
+            if view is None:
+                view = VexDocument(doc.source, doc.url, [e for e in doc.entries if e.status == STATUS_FIXED])
+                self._doc_index[key] = view
+            return view
 
     def _resolve_identity(self, ctx: _Context) -> None:
         parsed = ctx.parsed
@@ -1112,6 +1125,10 @@ class EvidenceResolver:
         vex_groups = sorted({e.group for e in ctx.vex_entries(FEED_STATUSES) if e.artifact.lower() == art and e.group})
         if vex_groups:
             return vex_groups
+        legacy = ctx.legacy_all.entries if ctx.legacy_all else []
+        legacy_groups = sorted({e.group for e in legacy if e.artifact.lower() == art and e.group})
+        if legacy_groups:
+            return legacy_groups
         return self._osv_groups_from_advisories(ctx.cve, art)
 
     def _osv_groups_from_advisories(self, cve: str, artifact_lower: str) -> list[str]:
