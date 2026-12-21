@@ -307,7 +307,7 @@ class _FileLock:
         self.path = path
         self._handle: Any = None
 
-    def __enter__(self) -> _FileLock:
+    def __enter__(self) -> None:
         handle = open(self.path, "a+b")
         deadline = time.monotonic() + LEDGER_LOCK_SECONDS
         while True:
@@ -320,9 +320,8 @@ class _FileLock:
                     raise
                 time.sleep(0.01)
         self._handle = handle
-        return self
 
-    def __exit__(self, *exc_info: Any) -> None:
+    def __exit__(self, *exc_info: object) -> None:
         try:
             _lock_first_byte(self._handle, False)
         finally:
