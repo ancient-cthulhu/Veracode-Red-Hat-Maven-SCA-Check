@@ -1235,14 +1235,24 @@ class EvidenceResolver:
         if parsed.group_id_verified and parsed.group_id:
             return [parsed.group_id]
         art = parsed.artifact_id.lower()
-        vex_groups = sorted({e.group for e in ctx.vex_entries(FEED_STATUSES) if e.artifact.lower() == art and e.group})
+        vex_groups = self._major_compatible_groups(
+            ctx, sorted({e.group for e in ctx.vex_entries(FEED_STATUSES) if e.artifact.lower() == art and e.group}))
         if vex_groups:
             return vex_groups
         legacy = ctx.legacy_all.entries if ctx.legacy_all else []
-        legacy_groups = sorted({e.group for e in legacy if e.artifact.lower() == art and e.group})
+        legacy_groups = self._major_compatible_groups(
+            ctx, sorted({e.group for e in legacy if e.artifact.lower() == art and e.group}))
         if legacy_groups:
             return legacy_groups
         return self._osv_groups_from_advisories(ctx.cve, art) or self._mapped_groups(art)
+
+    @staticmethod
+    def _major_compatible_groups(ctx: _Context, groups: list[str]) -> list[str]:
+        jar = ctx.jar_rh
+        match = re.match(r"(\d+)", jar.upstream) if jar is not None else None
+        if match is None or int(match.group(1)) >= 3:
+            return groups
+        return [g for g in groups if not g.lower().startswith("tools.jackson.")]
 
     def _mapped_groups(self, artifact_lower: str) -> list[str]:
         for key, value in self.rules.maven_group_overrides.items():
