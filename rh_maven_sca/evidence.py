@@ -841,8 +841,10 @@ class EvidenceResolver:
         prefix = (parsed.name_prefix or "").lower()
         if "." not in prefix:
             return
-        entries = ctx.vex_entries(FEED_STATUSES)
         art = parsed.artifact_id.lower()
+        if parsed.group_id_verified and parsed.group_id and art == prefix:
+            return
+        entries = ctx.vex_entries(FEED_STATUSES)
         group = (parsed.group_id or "").lower() if parsed.group_id_verified else ""
         if any(e.artifact.lower() == art and (not group or e.group.lower() == group) for e in entries):
             return
