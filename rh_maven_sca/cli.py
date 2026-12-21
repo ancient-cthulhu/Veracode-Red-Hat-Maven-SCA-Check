@@ -331,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=86400,
         help=(
             "OSV response cache TTL in seconds (default: 86400 = 24h; 0 = never expire). "
-            "Red Hat VEX documents are revalidated on every run."
+            "Red Hat VEX documents are revalidated on every run; a 404 is remembered for 6 hours."
         ),
     )
     evidence.add_argument(
