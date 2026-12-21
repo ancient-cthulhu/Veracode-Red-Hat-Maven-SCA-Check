@@ -66,6 +66,8 @@ HOST_MIN_INTERVAL = 0.2
 FETCH_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_AFTER = 60.0
+NOT_FOUND_TTL = 6 * 3600.0
+META_KEYS = ("saved_at", "etag", "last_modified")
 PAUSE_SLICE = 0.25
 OSV_MAX_PAGES = 20
 
@@ -265,7 +267,43 @@ class DiskJsonCache:
             return None
         if not isinstance(record, dict) or "body" not in record:
             return None
+        meta = self._read_meta(path)
+        record.update((k, meta[k]) for k in META_KEYS if k in meta)
         return record
+
+    def _read_meta(self, path: Path) -> dict[str, Any]:
+        meta_path = path.with_suffix(".meta")
+        if not meta_path.is_file():
+            return {}
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return meta if isinstance(meta, dict) else {}
+
+    def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
+        tmp_path: Optional[Path] = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+            os.replace(tmp_path, path)
+        except OSError:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _drop_meta(self, path: Path) -> None:
+        meta_path = path.with_suffix(".meta")
+        if meta_path.is_file():
+            try:
+                meta_path.unlink()
+            except OSError:
+                pass
 
     def write_record(self, namespace: str, key: str, record: dict[str, Any]) -> None:
         mem_key = f"{namespace}:{key}"
@@ -276,25 +314,30 @@ class DiskJsonCache:
         path = self._file_for(namespace, key)
         if path is None:
             return
-        tmp_path: Optional[Path] = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(record, handle)
-            os.replace(tmp_path, path)
-        except OSError:
-            if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        self._atomic_write(path, record)
+        self._drop_meta(path)
+
+    def update_meta(self, namespace: str, key: str, fields: dict[str, Any]) -> None:
+        mem_key = f"{namespace}:{key}"
+        if self.root is None:
+            with self._lock:
+                held = self._mem.get(mem_key)
+                if held is not None:
+                    self._mem[mem_key] = dict(held, **fields)
+            return
+        path = self._file_for(namespace, key)
+        if path is None or not path.is_file():
+            return
+        meta = self._read_meta(path)
+        meta.update(fields)
+        self._atomic_write(path.with_suffix(".meta"), meta)
 
     def delete_record(self, namespace: str, key: str) -> None:
         with self._lock:
             self._mem.pop(f"{namespace}:{key}", None)
         path = self._file_for(namespace, key)
+        if path is not None:
+            self._drop_meta(path)
         if path is not None and path.is_file():
             try:
                 path.unlink()
@@ -755,6 +798,10 @@ class EvidenceResolver:
                 if record is None:
                     raise EvidenceUnavailable(source, url, "offline mode and no cached copy")
                 return self._remember(memo_key, record["body"])
+            if record is not None and record.get("status") == 404:
+                if time.time() - float(record.get("saved_at") or 0) <= NOT_FOUND_TTL:
+                    return self._remember(memo_key, None)
+                record = None
             if record is not None and not revalidate and self.cache.is_fresh(record):
                 return self._remember(memo_key, record["body"])
             headers: dict[str, str] = {}
@@ -765,12 +812,14 @@ class EvidenceResolver:
                     headers["If-Modified-Since"] = str(record["last_modified"])
             status, data, resp = self._download(source, method, url, headers, body)
             if status == 304 and record is not None:
-                record["saved_at"] = time.time()
-                self.cache.write_record(namespace, key, record)
+                fields: dict[str, Any] = {"saved_at": time.time()}
+                for field_name, header in (("etag", "ETag"), ("last_modified", "Last-Modified")):
+                    if resp.headers.get(header):
+                        fields[field_name] = resp.headers.get(header)
+                self.cache.update_meta(namespace, key, fields)
                 return self._remember(memo_key, record["body"])
             if status == 404:
-                if record is not None:
-                    self.cache.delete_record(namespace, key)
+                self.cache.write_record(namespace, key, {"saved_at": time.time(), "url": url, "status": 404, "body": None})
                 return self._remember(memo_key, None)
             if status != 200:
                 raise EvidenceUnavailable(source, url, f"HTTP {status}")
