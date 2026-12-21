@@ -4,15 +4,18 @@ import argparse
 import codecs
 import math
 import os
-import re
+import signal
+import ssl
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from .engine import (
+    RE_UUID,
     LedgerError,
     OutputPathError,
+    OutputPaths,
     RedHatMavenScaTriager,
     RunConfig,
     RunSummary,
@@ -22,8 +25,9 @@ from .engine import (
     executed_plan_path,
     load_plan,
     preflight_output,
+    write_failure_outputs,
 )
-from .evidence import DiskJsonCache, EvidenceResolver, RuleBook
+from .evidence import RE_CVE, DiskJsonCache, EvidenceResolver, RuleBook
 from .parser import parse_product_cpe
 from .veracode_client import (
     RunInterrupted,
@@ -38,10 +42,6 @@ from .veracode_client import (
 VALID_MODES = ("dry-run", "comment", "propose", "approve", "propose-and-approve")
 VALID_MITIGATION_ACTIONS = ("FP", "BYENV", "BYDESIGN", "ACCEPTRISK")
 CACHE_DIR_NAME = "veracode-rh-maven-sca"
-RE_UUID = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 
 
 class UsageError(ValueError):
@@ -106,6 +106,16 @@ def _non_blank(text: str) -> str:
     return value
 
 
+def _app_guid(text: str) -> str:
+    value = text.strip()
+    if not RE_UUID.match(value):
+        raise argparse.ArgumentTypeError(
+            f"expected an application GUID such as 3fa85f64-5717-4562-b3fc-2c963f66afa6, got {text!r} "
+            "(use --app-name for application profile names)"
+        )
+    return value
+
+
 def _product_cpe(text: str) -> str:
     value = text.strip().lower()
     stream = parse_product_cpe(value)
@@ -161,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     app_grp.add_argument(
         "--app-guid",
-        type=_non_blank,
+        type=_app_guid,
         help="Single Veracode application GUID.",
     )
     app_grp.add_argument(
@@ -321,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=86400,
         help=(
             "OSV response cache TTL in seconds (default: 86400 = 24h; 0 = never expire). "
-            "Red Hat VEX documents are revalidated on every run."
+            "Red Hat VEX documents are revalidated on every run; a 404 is remembered for 6 hours."
         ),
     )
     evidence.add_argument(
@@ -397,15 +407,55 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _configure_streams() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
+class _QuietStream:
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self.closed_pipe = False
+
+    def write(self, text: str) -> int:
+        if not self.closed_pipe:
+            try:
+                return self._stream.write(text)
+            except OSError:
+                self._silence()
+        return len(text)
+
+    def flush(self) -> None:
+        if not self.closed_pipe:
+            try:
+                self._stream.flush()
+            except OSError:
+                self._silence()
+
+    def _silence(self) -> None:
+        self.closed_pipe = True
         try:
-            reconfigure(errors="backslashreplace")
-        except (ValueError, OSError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return
+        try:
+            os.dup2(devnull, self._stream.fileno())
+        except (OSError, ValueError, AttributeError):
             pass
+        finally:
+            os.close(devnull)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _configure_streams() -> None:
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None or isinstance(stream, _QuietStream):
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (ValueError, OSError):
+                pass
+        setattr(sys, name, _QuietStream(stream))
 
 
 def _same_path(a: Path, b: Path) -> bool:
@@ -424,6 +474,9 @@ def _resolve_output_paths(args: argparse.Namespace, from_plan: Optional[Path]) -
     named = [("--output", output_csv), ("plan JSON", plan_json), ("reconciliation CSV", recon_csv)]
     if from_plan is not None:
         named.append(("--from-plan", from_plan))
+    for label, value in (("--rules", args.rules), ("--apps-file", args.apps_file), ("--ca-cert", args.ca_cert)):
+        if value and str(value).strip():
+            named.append((label, Path(str(value).strip()).resolve()))
     for index, (label_a, path_a) in enumerate(named):
         for label_b, path_b in named[index + 1:]:
             if _same_path(path_a, path_b):
@@ -451,6 +504,14 @@ def _load_rules(args: argparse.Namespace) -> RuleBook:
     return rules
 
 
+def _cve_filter(value: Optional[str]) -> frozenset[str]:
+    cves = [c.strip().upper() for c in (value or "").split(",") if c.strip()]
+    bad = [c for c in cves if not RE_CVE.match(c)]
+    if bad:
+        raise UsageError(f"--cve expects CVE ids like CVE-2024-29025, got: {', '.join(bad)[:200]}")
+    return frozenset(cves)
+
+
 def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
     return RunConfig(
         mode=args.mode,
@@ -459,7 +520,7 @@ def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
         include_closed=args.include_closed,
         violates_policy_only=args.violates_policy,
         severity_gte=args.severity_gte,
-        cve_filter=frozenset(c.strip().upper() for c in (args.cve or "").split(",") if c.strip()),
+        cve_filter=_cve_filter(args.cve),
         require_quarkus_app=args.require_quarkus_app,
         redhat_jars_only=args.redhat_jars_only,
         use_sbom=not args.no_sbom,
@@ -504,11 +565,40 @@ def _read_plan(args: argparse.Namespace, config: RunConfig) -> Optional[Path]:
     return path
 
 
+def _check_cache_dir(cache_dir: Path) -> Path:
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UsageError(f"--cache-dir {cache_dir} cannot be used as a directory: {exc.strerror or exc}") from exc
+    return cache_dir
+
+
+def _check_ca_bundle(ca_cert: Optional[str]) -> None:
+    label, path = "--ca-cert", (ca_cert or "").strip()
+    if not path:
+        for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            if os.environ.get(name):
+                label, path = name, os.environ[name]
+                break
+    if not path or os.path.isdir(path):
+        return
+    if not os.path.isfile(path):
+        raise UsageError(f"{label} {path} does not exist; point it to the CA bundle (.pem) file")
+    try:
+        ssl.create_default_context().load_verify_locations(cafile=path)
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise UsageError(
+            f"{label} {path} has no usable PEM certificate ({exc}); export the CA certificate as "
+            "Base-64 encoded X.509 (PEM)"
+        ) from exc
+
+
 def prepare(args: argparse.Namespace) -> Prepared:
     if args.mode == "propose-and-approve" and args.max_mutations is not None and args.max_mutations < 2:
         raise UsageError("--mode propose-and-approve sends 2 writes per finding; use --max-mutations 2 or more")
+    _check_ca_bundle(args.ca_cert)
     file_guids, file_names = _read_apps_file(args)
-    cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else default_cache_dir()
+    cache_dir = _check_cache_dir(Path(args.cache_dir).resolve() if args.cache_dir else default_cache_dir())
     config = _build_config(args, cache_dir)
     from_plan = _read_plan(args, config)
     output_csv, plan_json, recon_csv = _resolve_output_paths(args, from_plan)
@@ -539,7 +629,7 @@ def _connect(args: argparse.Namespace) -> tuple[VeracodeClient, str]:
     return client, base_url
 
 
-def _check_identity(client: VeracodeClient, base_url: str) -> Optional[int]:
+def _check_identity(client: VeracodeClient, base_url: str) -> str:
     try:
         principal = client.get_principal()
     except VeracodeAuthError as exc:
@@ -548,12 +638,12 @@ def _check_identity(client: VeracodeClient, base_url: str) -> Optional[int]:
             "Check the API ID/key, the --profile section and the account's API roles.",
             file=sys.stderr,
         )
-        return 1
+        return f"authentication failed: {exc}"
     except VeracodeApiError as exc:
         print(f"Veracode connectivity check failed ({base_url}): {exc}", file=sys.stderr)
-        return 1
+        return f"connectivity check failed: {exc}"
     print(f"Veracode Identity : {describe_principal(principal)}")
-    return None
+    return ""
 
 
 def _names_missing(requested: list[str], apps: list[dict[str, Any]]) -> list[str]:
@@ -617,10 +707,9 @@ def _print_header(args: argparse.Namespace, prepared: Prepared, base_url: str, a
         print(f"Offline Evidence  : {args.offline}")
 
 
-def _print_summary(summary: Optional[RunSummary], triager: RedHatMavenScaTriager, missing: list[str]) -> None:
+def _print_summary(summary: Optional[RunSummary], paths: dict[str, Path], missing: list[str]) -> None:
     if summary is None:
         return
-    paths = triager.written_paths
     print("\nRun Summary")
     status = summary.status if not missing or summary.status != "COMPLETE" else "INCOMPLETE"
     print(f"  Status               : {status}" + (f" ({summary.detail})" if summary.detail else ""))
@@ -679,10 +768,25 @@ def _plan_filters_from_args(args: argparse.Namespace, prepared: Prepared) -> dic
     return filters
 
 
+def _plan_apps_missing(args: argparse.Namespace, prepared: Prepared, plan: dict[str, Any]) -> list[str]:
+    guids: set[str] = set()
+    names: set[str] = set()
+    for item in plan["actions"]:
+        guid = str(item.get("app_guid") or "").strip()
+        guids.add(guid.lower())
+        names.add((str(item.get("app_name") or "").strip() or guid).lower())
+    requested_guids = [args.app_guid] if args.app_guid else list(prepared.file_guids)
+    requested_names = list(args.app_name or prepared.file_names)
+    return [g for g in requested_guids if g.lower() not in guids] + [n for n in requested_names if n.lower() not in names]
+
+
 def _execute(
     args: argparse.Namespace, prepared: Prepared, client: VeracodeClient, base_url: str, triager: RedHatMavenScaTriager
-) -> Optional[tuple[RunSummary, list[str]]]:
+) -> Union[str, tuple[RunSummary, list[str]]]:
     if prepared.from_plan is not None:
+        missing = _plan_apps_missing(args, prepared, load_plan(prepared.from_plan))
+        if missing:
+            print(f"Warning: requested application(s) not found in the plan: {', '.join(missing)}", file=sys.stderr)
         _print_header(args, prepared, base_url, None)
         summary, _, _ = triager.run_from_plan(
             input_plan_path=prepared.from_plan,
@@ -691,12 +795,12 @@ def _execute(
             recon_csv=prepared.recon_csv,
             **_plan_filters_from_args(args, prepared),
         )
-        return summary, []
+        return summary, missing
     try:
         applications, missing = select_applications(client, args, prepared)
     except VeracodeApiError as exc:
         print(f"Failed to list applications: {exc}", file=sys.stderr)
-        return None
+        return str(exc)
     if missing:
         print(f"Warning: requested application(s) not found: {', '.join(missing)}", file=sys.stderr)
     _print_header(args, prepared, base_url, len(applications))
@@ -709,43 +813,59 @@ def _execute(
     return summary, missing
 
 
+def _stopped(
+    prepared: Prepared, triager: Optional[RedHatMavenScaTriager], context: str, detail: str, code: int
+) -> int:
+    if triager is not None and triager.last_summary is not None:
+        _print_summary(triager.last_summary, triager.written_paths, [])
+        return code
+    paths = OutputPaths(csv=prepared.output_csv, plan=prepared.plan_json, recon=prepared.recon_csv)
+    status = "INTERRUPTED" if code == 130 else "ABORTED"
+    try:
+        summary, written = write_failure_outputs(prepared.config, paths, context, status, detail)
+    except OSError as exc:
+        print(f"Warning: could not write the report files: {exc}", file=sys.stderr)
+        return code
+    _print_summary(summary, written, [])
+    return code
+
+
 def _run(args: argparse.Namespace, prepared: Prepared) -> int:
     try:
         client, base_url = _connect(args)
     except VeracodeAuthError as exc:
         print(f"Authentication error: {exc}", file=sys.stderr)
-        return 1
+        return _stopped(prepared, None, "CREDENTIALS", str(exc), 1)
     except VeracodeRegionError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     triager = _make_triager(args, prepared, client)
-    failed_identity = _check_identity(client, base_url)
-    if failed_identity is not None:
-        return failed_identity
     try:
+        identity_error = _check_identity(client, base_url)
+        if identity_error:
+            return _stopped(prepared, triager, "CONNECTIVITY", identity_error, 1)
         result = _execute(args, prepared, client, base_url, triager)
     except VeracodeAuthError as exc:
         print(f"Fatal authentication/permission error: {exc}", file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 1
+        return _stopped(prepared, triager, "RUN", str(exc), 1)
     except (KeyboardInterrupt, RunInterrupted):
-        print("Interrupted by user; partial outputs written." if triager.last_summary else "Interrupted by user.",
-              file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 130
+        print("Interrupted by user; partial outputs written.", file=sys.stderr)
+        return _stopped(prepared, triager, "RUN", "run interrupted by user", 130)
     except Exception as exc:
         print(f"Fatal error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        _print_summary(triager.last_summary, triager, [])
-        return 1
-    if result is None:
-        return 1
+        return _stopped(prepared, triager, "RUN", f"{type(exc).__name__}: {exc}", 1)
+    if isinstance(result, str):
+        return _stopped(prepared, triager, "APPLICATION_LIST", result, 1)
     summary, missing = result
-    _print_summary(summary, triager, missing)
+    _print_summary(summary, triager.written_paths, missing)
     return 0 if summary.complete and not missing else 1
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    _configure_streams()
+def _terminate(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
+def _main(argv: Optional[list[str]]) -> int:
     args = build_parser().parse_args(argv)
     try:
         prepared = prepare(args)
@@ -756,3 +876,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted by user.", file=sys.stderr)
         return 130
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    _configure_streams()
+    try:
+        previous = signal.signal(signal.SIGTERM, _terminate)
+    except ValueError:
+        previous = None
+    try:
+        return _main(argv)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)

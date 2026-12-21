@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -21,7 +22,9 @@ from .parser import (
     is_redhat_version,
     parse_maven_artifact,
 )
+from .textfile import read_json
 from .veracode_client import (
+    RE_UUID,
     RunInterrupted,
     VeracodeApiError,
     VeracodeAuthError,
@@ -36,8 +39,10 @@ EVALUATION_ERROR = "EVALUATION_ERROR"
 ALWAYS_REPORTED = frozenset({EVIDENCE_UNAVAILABLE, EVALUATION_ERROR})
 MAX_CONSECUTIVE_POST_FAILURES = 5
 POLL_SECONDS = 0.5
+REPLACE_ATTEMPTS = 5
+LEDGER_LOCK_SECONDS = 30.0
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
-HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED"})
+HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
 RE_HISTORY_TS = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
@@ -275,6 +280,7 @@ class _AppContext:
     annotations: dict[tuple[str, str], ExistingAnnotationState]
     annotations_failed: bool
     policy_keys: set[tuple[str, str]]
+    sbom_failed: bool = False
 
 
 @dataclass
@@ -296,6 +302,46 @@ class _RunState:
     detail: str = ""
 
 
+class _FileLock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._handle: Any = None
+
+    def __enter__(self) -> None:
+        handle = open(self.path, "a+b")
+        deadline = time.monotonic() + LEDGER_LOCK_SECONDS
+        while True:
+            try:
+                _lock_first_byte(handle, True)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    handle.close()
+                    raise
+                time.sleep(0.01)
+        self._handle = handle
+
+    def __exit__(self, *exc_info: object) -> None:
+        try:
+            _lock_first_byte(self._handle, False)
+        finally:
+            self._handle.close()
+
+
+def _lock_first_byte(handle: Any, lock: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
+
+
+def _ledger_lock(path: Path) -> _FileLock:
+    return _FileLock(path.with_name(path.name + ".lock"))
+
+
 class CommentLedger:
     def __init__(self, path: Optional[Path]) -> None:
         self.path = path
@@ -304,8 +350,9 @@ class CommentLedger:
         self.write_error = ""
         if self.path is not None and self.path.exists():
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                with _ledger_lock(self.path):
+                    raw = read_json(self.path)
+            except (OSError, ValueError) as exc:
                 raise LedgerError(f"comment ledger {self.path} is unreadable: {exc}") from exc
             if not isinstance(raw, list):
                 raise LedgerError(f"comment ledger {self.path} is not a JSON list")
@@ -323,14 +370,23 @@ class CommentLedger:
         with self._lock:
             return self._encode(app_guid, component_id, cve_name) in self._keys
 
+    def _stored_keys(self) -> set[str]:
+        try:
+            raw = read_json(self.path) if self.path is not None else []
+        except (OSError, ValueError):
+            return set()
+        return {str(x) for x in raw} if isinstance(raw, list) else set()
+
     def record_commented(self, app_guid: str, component_id: str, cve_name: str) -> None:
         with self._lock:
             self._keys.add(self._encode(app_guid, component_id, cve_name))
-            snapshot = sorted(self._keys)
             if self.path is None:
                 return
             try:
-                atomic_write_json(self.path, snapshot)
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with _ledger_lock(self.path):
+                    self._keys |= self._stored_keys()
+                    atomic_write_json(self.path, sorted(self._keys))
             except OSError as exc:
                 if not self.write_error:
                     print(
@@ -705,7 +761,7 @@ def atomic_write_csv(
                 writer.writerow(
                     {k: neutralize_csv_cell(row.get(k, ""), raw_cells=raw_cells) for k in fieldnames}
                 )
-        os.replace(tmp_path, path)
+        _replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
             try:
@@ -715,6 +771,17 @@ def atomic_write_csv(
         raise
 
 
+def _replace(src: Path, dst: Path) -> None:
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= REPLACE_ATTEMPTS:
+                raise
+            time.sleep(0.05 * 2 ** attempt)
+
+
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -722,7 +789,7 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+        _replace(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
             try:
@@ -770,11 +837,11 @@ def preflight_output(path: Path) -> tuple[Path, str]:
         raise OutputPathError(f"output path is a directory: {path}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, probe = tempfile.mkstemp(prefix=".write-probe.", dir=str(path.parent))
+        fd, probe = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
         os.close(fd)
         os.unlink(probe)
     except OSError as exc:
-        raise OutputPathError(f"cannot write to {path.parent}: {exc}") from exc
+        raise OutputPathError(f"cannot write {path.name} in {path.parent}: {exc}") from exc
     if output_is_locked(path):
         alternative = timestamped_sibling(path)
         return alternative, (
@@ -805,8 +872,19 @@ def _validate_plan_filters(filters: Any, path: Path) -> None:
         raise PlanError(f"filters.cve_filter in {path} must be a list of CVE IDs")
 
 
+def _plan_identity_error(item: dict[str, Any]) -> str:
+    app_guid, component_id, cve_name = item.get("app_guid"), item.get("component_id"), item.get("cve_name")
+    if not isinstance(app_guid, str) or not RE_UUID.match(app_guid.strip()):
+        return f"app_guid must be an application GUID, got {repr(app_guid)[:80]}"
+    if not isinstance(component_id, str) or not component_id.strip():
+        return f"component_id must be a non-empty string, got {repr(component_id)[:80]}"
+    if not isinstance(cve_name, str) or not cve_name.strip().upper().startswith("CVE-"):
+        return f"cve_name must be a CVE id, got {repr(cve_name)[:80]}"
+    return ""
+
+
 def load_plan(path: Path) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = read_json(path)
     if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
         raise PlanError(f"invalid plan structure in {path}: expected an object with an 'actions' list")
     for index, item in enumerate(raw["actions"]):
@@ -814,6 +892,9 @@ def load_plan(path: Path) -> dict[str, Any]:
             raise PlanError(f"actions[{index}] in {path} is not an object")
         if "skip" in item and not isinstance(item["skip"], bool):
             raise PlanError(f"actions[{index}].skip in {path} must be true or false, got {item['skip']!r}")
+        problem = _plan_identity_error(item)
+        if problem:
+            raise PlanError(f"actions[{index}].{problem} in {path}")
     action = raw.get("mitigation_action")
     if action is not None and not isinstance(action, str):
         raise PlanError(f"mitigation_action in {path} must be a string")
@@ -877,6 +958,55 @@ def _recon_row(app_name: str, app_guid: str, context: str, status: str, detail: 
 
 def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
+
+
+def _write_file(kind: str, path: Path, writer: Callable[[Path], None], written: dict[str, Path]) -> None:
+    try:
+        writer(path)
+    except PermissionError as exc:
+        alternative = timestamped_sibling(path)
+        print(
+            f"Warning: cannot replace {path} ({exc}); close it if it is open in Excel. "
+            f"Writing {alternative} instead.",
+            file=sys.stderr,
+        )
+        writer(alternative)
+        path = alternative
+    written[kind] = path
+
+
+def write_outputs(
+    config: RunConfig,
+    summary: RunSummary,
+    rows: list[EvaluatedFindingRow],
+    recon: list[ReconciliationRow],
+    paths: OutputPaths,
+    written: dict[str, Path],
+) -> None:
+    _write_file("csv", paths.csv, lambda p: atomic_write_csv(
+        p, REPORT_FIELDNAMES, (row_to_csv_dict(r) for r in rows), config.excel_bom, config.raw_cells), written)
+    _write_file("recon", paths.recon, lambda p: atomic_write_csv(
+        p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in recon), config.excel_bom, config.raw_cells), written)
+    plan_payload = {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "mode": config.mode,
+        "mitigation_action": config.mitigation_action,
+        "filters": plan_filters(config),
+        "status": summary.status,
+        "summary": asdict(summary),
+        "actions": [row_to_plan_action(r) for r in rows],
+    }
+    _write_file("plan", paths.plan, lambda p: atomic_write_json(p, plan_payload), written)
+
+
+def write_failure_outputs(
+    config: RunConfig, paths: OutputPaths, context: str, status: str, detail: str
+) -> tuple[RunSummary, dict[str, Path]]:
+    summary = RunSummary(status=status, detail=detail, complete=False, context_failures=1)
+    recon = [_recon_row("", "", context, "INTERRUPTED" if status == "INTERRUPTED" else "FAILED", detail)]
+    written: dict[str, Path] = {}
+    write_outputs(config, summary, [], recon, paths, written)
+    return summary, written
 
 
 def row_to_csv_dict(row: EvaluatedFindingRow) -> dict[str, Any]:
@@ -1043,6 +1173,8 @@ class RedHatMavenScaTriager:
         self.ledger = CommentLedger(config.ledger_path if config.mode == "comment" else None)
         client_event = getattr(veracode_client, "stop_event", None)
         self.stop_event: threading.Event = client_event if isinstance(client_event, threading.Event) else threading.Event()
+        if isinstance(getattr(evidence_resolver, "stop_event", None), threading.Event):
+            evidence_resolver.stop_event = self.stop_event
         self.last_summary: Optional[RunSummary] = None
         self.written_paths: dict[str, Path] = {}
         self._post_attempts = 0
@@ -1086,13 +1218,28 @@ class RedHatMavenScaTriager:
         recon_rows.append(_recon_row(app_name, app_guid, "SCA_ANNOTATIONS_FETCH", "FAILED", detail))
         return {}, True
 
-    def _fetch_sbom(self, app_guid: str) -> Optional[dict[str, Any]]:
+    def _fetch_sbom(
+        self, app_guid: str, app_name: str, recon_rows: list[ReconciliationRow]
+    ) -> tuple[Optional[dict[str, Any]], bool]:
         if not self.config.use_sbom or not hasattr(self.veracode, "get_application_sbom_cyclonedx"):
-            return None
+            return None, False
         try:
-            return self.veracode.get_application_sbom_cyclonedx(app_guid)
-        except VeracodeApiError:
-            return None
+            sbom = self.veracode.get_application_sbom_cyclonedx(app_guid)
+        except VeracodeAuthError as exc:
+            if exc.status_code != 403:
+                raise
+            recon_rows.append(_recon_row(app_name, app_guid, "SBOM", "NO_SBOM",
+                                         f"Products detected from findings only, no SBOM access: {exc}"))
+            return None, False
+        except VeracodeApiError as exc:
+            detail = str(exc)
+        else:
+            if not isinstance(sbom, dict) or isinstance(sbom.get("components", []), list):
+                return sbom, False
+            detail = "SBOM 'components' is not a list"
+        recon_rows.append(_recon_row(app_name, app_guid, "SBOM", "FAILED",
+                                     f"{detail}; matched findings of this application are not written"))
+        return None, True
 
     def _fetch_context_findings(
         self,
@@ -1148,6 +1295,8 @@ class RedHatMavenScaTriager:
         existing: ExistingAnnotationState,
         resolution_status: str,
     ) -> tuple[str, str]:
+        if decision.matched and app_ctx.sbom_failed:
+            return "NONE", "SBOM_FETCH_FAILED"
         if decision.matched and app_ctx.annotations_failed and self.config.mode != "dry-run":
             return "NONE", "ANNOTATIONS_FETCH_FAILED"
         if decision.matched and ctx_name != "POLICY" and key not in app_ctx.policy_keys:
@@ -1318,7 +1467,7 @@ class RedHatMavenScaTriager:
         self._check_stop()
         contexts = self._list_contexts(app_guid, app_name, recon_rows)
         annotations, annotations_failed = self._fetch_annotations(app_guid, app_name, recon_rows)
-        sbom = self._fetch_sbom(app_guid)
+        sbom, sbom_failed = self._fetch_sbom(app_guid, app_name, recon_rows)
         context_findings = self._fetch_context_findings(app_guid, app_name, contexts, recon_rows)
         all_findings = [f for _, items, _, _ in context_findings for f in items]
         detected_cpes, has_rh_artifacts, quarkus_detected = detect_app_redhat_products(
@@ -1335,6 +1484,7 @@ class RedHatMavenScaTriager:
             annotations=annotations,
             annotations_failed=annotations_failed,
             policy_keys={_finding_key(f) for ctx, items, _, _ in context_findings if ctx == "POLICY" for f in items},
+            sbom_failed=sbom_failed,
         )
         rows: list[EvaluatedFindingRow] = []
         for ctx_name, findings, expected, saw_404 in context_findings:
@@ -1532,45 +1682,8 @@ class RedHatMavenScaTriager:
         state.recon.sort(key=_recon_sort_key)
         summary = self._summarize(state, apps_processed)
         self.last_summary = summary
-        self._write_outputs(summary, state.rows, state.recon, paths)
+        write_outputs(self.config, summary, state.rows, state.recon, paths, self.written_paths)
         return summary
-
-    def _write_file(self, kind: str, path: Path, writer: Callable[[Path], None]) -> None:
-        try:
-            writer(path)
-        except PermissionError as exc:
-            alternative = timestamped_sibling(path)
-            print(
-                f"Warning: cannot replace {path} ({exc}); close it if it is open in Excel. "
-                f"Writing {alternative} instead.",
-                file=sys.stderr,
-            )
-            writer(alternative)
-            path = alternative
-        self.written_paths[kind] = path
-
-    def _write_outputs(
-        self,
-        summary: RunSummary,
-        all_rows: list[EvaluatedFindingRow],
-        all_recon: list[ReconciliationRow],
-        paths: OutputPaths,
-    ) -> None:
-        cfg = self.config
-        self._write_file("csv", paths.csv, lambda p: atomic_write_csv(
-            p, REPORT_FIELDNAMES, (row_to_csv_dict(r) for r in all_rows), cfg.excel_bom, cfg.raw_cells))
-        self._write_file("recon", paths.recon, lambda p: atomic_write_csv(
-            p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in all_recon), cfg.excel_bom, cfg.raw_cells))
-        plan_payload = {
-            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "mode": cfg.mode,
-            "mitigation_action": cfg.mitigation_action,
-            "filters": plan_filters(cfg),
-            "status": summary.status,
-            "summary": asdict(summary),
-            "actions": [row_to_plan_action(r) for r in all_rows],
-        }
-        self._write_file("plan", paths.plan, lambda p: atomic_write_json(p, plan_payload))
 
     @staticmethod
     def _paths(output_csv: Path, plan_json: Optional[Path], recon_csv: Optional[Path]) -> OutputPaths:

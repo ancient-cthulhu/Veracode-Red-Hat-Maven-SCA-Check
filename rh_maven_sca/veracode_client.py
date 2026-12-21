@@ -7,18 +7,22 @@ import hashlib
 import json
 import os
 import random
+import re
 import ssl
+import string
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 from veracode_api_signing.exceptions import VeracodeAPISigningException, VeracodeCredentialsError
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 from veracode_api_signing.regions import get_region_for_api_credential
+
+from .textfile import JSON_HOOKS, read_text
 
 REGION_API_BASES: dict[str, str] = {
     "e": "https://api.veracode.eu",
@@ -31,6 +35,9 @@ REGION_NAME_BASES: dict[str, str] = {
     "global": REGION_API_BASES["g"],
 }
 PRINCIPAL_PATH = "/api/authn/v2/principal"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+USER_AGENT = "Veracode-RedHat-Maven-SCA/1.0"
+RE_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
 
 SCA_INVALID_PARAMS = frozenset({
     "include_annot",
@@ -164,9 +171,78 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _name_queries(name: str) -> list[str]:
     encoded = quote(name, safe="")
     return [name] if encoded == name else [name, encoded]
+
+
+def _app(app_guid: Any) -> str:
+    if not isinstance(app_guid, str) or not RE_UUID.match(app_guid):
+        raise VeracodeApiError(f"Invalid application GUID {repr(app_guid)[:80]}; not used in a request URL")
+    return app_guid
+
+
+def _credentials_file_error(exc: BaseException) -> str:
+    if isinstance(exc, UnicodeDecodeError):
+        return "it is not UTF-8 or UTF-16 text"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror or 'cannot read it'}"
+    if isinstance(exc, configparser.MissingSectionHeaderError):
+        return f"line {exc.lineno} comes before the first [profile] header"
+    if isinstance(exc, configparser.DuplicateSectionError):
+        return f"section [{exc.section}] appears twice (line {exc.lineno})"
+    if isinstance(exc, configparser.DuplicateOptionError):
+        return f"{exc.option} appears twice in [{exc.section}] (line {exc.lineno})"
+    if isinstance(exc, configparser.ParsingError):
+        lines = ", ".join(str(error[0]) for error in getattr(exc, "errors", []))
+        return f"line {lines} is not a 'name = value' entry" if lines else "it is not an INI file"
+    return f"{type(exc).__name__} while parsing it"
+
+
+def _credential_shape(value: str) -> str:
+    body = value.rsplit("-", 1)[-1]
+    kind = "hex" if body and all(c in string.hexdigits for c in body) else "not hex"
+    return f"{len(value)} characters, {kind}"
+
+
+def _signing_error(api_key_id: str, api_key_secret: str) -> str:
+    return (
+        f"HMAC signing failed: the API key ID ({_credential_shape(api_key_id)}) or secret "
+        f"({_credential_shape(api_key_secret)}) is malformed; expected a 32-character hex ID and a 128-character "
+        "hex secret, each with or without its region prefix. Check for quotes, spaces or a truncated value"
+    )
+
+
+def _duration(seconds: float) -> str:
+    if seconds >= 5400:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds >= 90:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{seconds:.0f} seconds"
+
+
+def _clock_hint(date_header: Optional[str]) -> str:
+    generic = "HMAC signatures expire after a few minutes, so also check that this computer's clock is correct"
+    try:
+        server_time = email.utils.parsedate_to_datetime(date_header or "")
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return generic
+    if server_time is None:
+        return generic
+    if server_time.tzinfo is None:
+        server_time = server_time.replace(tzinfo=dt.timezone.utc)
+    skew = (dt.datetime.now(dt.timezone.utc) - server_time).total_seconds()
+    if abs(skew) < 60:
+        return generic
+    direction = "ahead of" if skew > 0 else "behind"
+    return (
+        f"this computer's clock is {_duration(abs(skew))} {direction} the Veracode server's clock and HMAC "
+        "signatures expire after a few minutes: correct the clock and retry"
+    )
 
 
 def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
@@ -185,8 +261,12 @@ def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
 
     creds_path = Path.home() / ".veracode" / "credentials"
     if creds_path.is_file():
-        parser = configparser.ConfigParser()
-        parser.read(creds_path, encoding="utf-8")
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(read_text(creds_path), source=str(creds_path))
+        except (OSError, ValueError, configparser.Error) as exc:
+            message = f"Cannot read the Veracode credentials file {creds_path}: {_credentials_file_error(exc)}"
+            raise VeracodeAuthError(message) from None
         if parser.has_section(profile):
             api_id = parser.get(profile, "veracode_api_key_id", fallback="").strip()
             api_secret = parser.get(profile, "veracode_api_key_secret", fallback="").strip()
@@ -197,12 +277,24 @@ def resolve_veracode_credentials(profile: str = "default") -> tuple[str, str]:
     )
 
 
+def _checked_base(base: str, source: str) -> str:
+    value = base.strip().rstrip("/")
+    parts = urlsplit(value)
+    host = parts.hostname or ""
+    secure = parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK_HOSTS)
+    if not secure or not host or parts.query or parts.fragment:
+        raise VeracodeRegionError(
+            f"{source} must be an https:// URL such as https://api.veracode.com, got {base!r}"
+        )
+    return value
+
+
 def detect_api_base(api_key_id: str, override_base: Optional[str] = None) -> str:
     if override_base:
-        return override_base.rstrip("/")
+        return _checked_base(override_base, "--api-base")
     env_base = os.environ.get("VERACODE_API_BASE", "").strip()
     if env_base:
-        return env_base.rstrip("/")
+        return _checked_base(env_base, "VERACODE_API_BASE")
     try:
         region = get_region_for_api_credential(api_key_id)
     except VeracodeCredentialsError:
@@ -249,7 +341,7 @@ class VeracodeClient:
             )
             sess.headers.update({
                 "Accept": "application/json",
-                "User-Agent": "Veracode-RedHat-Maven-SCA/1.0",
+                "User-Agent": USER_AGENT,
             })
             self._thread_local.session = sess
         return sess
@@ -286,20 +378,25 @@ class VeracodeClient:
         return retry_after
 
     @staticmethod
-    def _decode(resp: requests.Response, method: str, path: str) -> dict[str, Any]:
+    def _decode(resp: requests.Response, method: str, path: str, is_write: bool = False) -> dict[str, Any]:
         if not resp.content:
-            return {}
+            if is_write:
+                return {}
+            raise VeracodeApiError(f"Empty response (HTTP {resp.status_code}) on {method} {path}",
+                                   status_code=resp.status_code)
+        error_cls = VeracodeWriteUnknownError if is_write else VeracodeApiError
+        unknown = "; the write may have been applied" if is_write else ""
         try:
-            payload = resp.json()
-        except ValueError as exc:
+            payload = resp.json(**JSON_HOOKS)
+        except (ValueError, RecursionError) as exc:
             ctype = resp.headers.get("Content-Type", "unknown")
-            raise VeracodeApiError(
-                f"Non-JSON response (HTTP {resp.status_code}, Content-Type {ctype}) on {method} {path}",
+            raise error_cls(
+                f"Non-JSON response (HTTP {resp.status_code}, Content-Type {ctype}) on {method} {path}{unknown}",
                 status_code=resp.status_code,
             ) from exc
         if not isinstance(payload, dict):
-            raise VeracodeApiError(
-                f"Unexpected JSON {type(payload).__name__} (expected an object) on {method} {path}",
+            raise error_cls(
+                f"Unexpected JSON {type(payload).__name__} (expected an object) on {method} {path}{unknown}",
                 status_code=resp.status_code,
             )
         return payload
@@ -311,7 +408,6 @@ class VeracodeClient:
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
         allow_404: bool = False,
-        allow_403: bool = False,
     ) -> Optional[dict[str, Any]]:
         url = f"{self.base_url}{path}"
         headers = {"Content-Type": "application/json"} if json_body is not None else None
@@ -330,9 +426,10 @@ class VeracodeClient:
                     headers=headers,
                     timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
                     verify=self.verify,
+                    allow_redirects=not is_write,
                 )
-            except VeracodeAPISigningException as exc:
-                raise VeracodeAuthError(f"HMAC signing failed: {exc}") from exc
+            except VeracodeAPISigningException:
+                raise VeracodeAuthError(_signing_error(self._api_key_id, self._api_key_secret)) from None
             except requests.RequestException as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if self._retry_exception(exc, is_write) and attempt < self.max_attempts:
@@ -345,13 +442,11 @@ class VeracodeClient:
                 raise VeracodeApiError(f"Request failed calling {path}: {last_error}") from exc
 
             status = resp.status_code
-            if status == 403 and allow_403:
-                return None
             if status in (401, 403):
-                raise VeracodeAuthError(
-                    f"HTTP {status} on {method} {path}: {resp.text[:400]}",
-                    status_code=status,
-                )
+                detail = f"HTTP {status} on {method} {path}: {resp.text[:400]}"
+                if status == 401:
+                    detail = f"{detail}; {_clock_hint(resp.headers.get('Date'))}"
+                raise VeracodeAuthError(detail, status_code=status)
             if status == 404 and allow_404:
                 return None
             if status in RETRYABLE_STATUS:
@@ -375,7 +470,16 @@ class VeracodeClient:
                     f"HTTP {status} on {method} {path}: {resp.text[:500]}",
                     status_code=status,
                 )
-            return self._decode(resp, method, path)
+            if status >= 300:
+                target = (resp.headers.get("Location") or "no Location header")[:200]
+                if is_write:
+                    raise VeracodeWriteUnknownError(
+                        f"HTTP {status} redirect ({target}) on {method} {path} was not followed; "
+                        "the write may have been applied",
+                        status_code=status,
+                    )
+                raise VeracodeApiError(f"HTTP {status} redirect ({target}) on {method} {path}", status_code=status)
+            return self._decode(resp, method, path, is_write)
 
         raise VeracodeApiError(f"Request failed on {method} {path}: {last_error}")
 
@@ -401,13 +505,17 @@ class VeracodeClient:
         items: list[dict[str, Any]] = []
         expected_total = 0
         seen_pages: set[str] = set()
+        seen_items: set[str] = set()
 
         while page < MAX_PAGES:
             query["page"] = page
             payload = self._request("GET", path, params=query, allow_404=allow_404)
             if payload is None:
                 return [], 0, True
-            page_info = payload.get("page") or {}
+            page_info = payload.get("page")
+            embedded = payload.get("_embedded")
+            if page == 0 and not isinstance(page_info, dict) and not isinstance(embedded, dict):
+                raise VeracodeApiError(f"Response on {path} has neither a 'page' nor an '_embedded' block")
             if not isinstance(page_info, dict):
                 page_info = {}
             if page == 0:
@@ -416,14 +524,20 @@ class VeracodeClient:
                 raise VeracodeApiError(
                     f"Pagination returned page {page_info.get('number')} when page {page} was requested on {path}"
                 )
-            batch = (payload.get("_embedded") or {}).get(embedded_key) or []
+            batch = (embedded if isinstance(embedded, dict) else {}).get(embedded_key) or []
+            if not isinstance(batch, list):
+                raise VeracodeApiError(f"Response on {path} has a non-list _embedded.{embedded_key}")
             if not batch:
                 break
-            signature = hashlib.sha256(json.dumps(batch, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+            signature = _digest(batch)
             if signature in seen_pages:
                 raise VeracodeApiError(f"Pagination returned a repeated page (page {page}) on {path}")
             seen_pages.add(signature)
-            items.extend(batch)
+            for item in batch:
+                key = _digest(item)
+                if isinstance(item, dict) and key not in seen_items:
+                    seen_items.add(key)
+                    items.append(item)
             total_pages = _as_int(page_info.get("total_pages"), 1)
             if page + 1 >= total_pages or total_pages == 0:
                 break
@@ -431,8 +545,25 @@ class VeracodeClient:
 
         return items, expected_total, False
 
+    def _get_all(
+        self,
+        path: str,
+        embedded_key: str,
+        params: Optional[dict[str, Any]] = None,
+        page_size: int = 500,
+        allow_404: bool = False,
+    ) -> list[dict[str, Any]]:
+        items, expected, _ = self._get_paginated(path, embedded_key, params=params, page_size=page_size,
+                                                 allow_404=allow_404)
+        if len(items) != expected:
+            raise VeracodeApiError(
+                f"{path} returned {len(items)} distinct {embedded_key} but reported {expected}; "
+                "the list changed while it was read, re-run"
+            )
+        return items
+
     def get_application(self, app_guid: str) -> dict[str, Any]:
-        payload = self._request("GET", f"/appsec/v1/applications/{app_guid}")
+        payload = self._request("GET", f"/appsec/v1/applications/{_app(app_guid)}")
         if not payload:
             raise VeracodeApiError(f"Application not found: {app_guid}", status_code=404)
         return payload
@@ -451,7 +582,7 @@ class VeracodeClient:
                 for query_name in _name_queries(original_name):
                     if matched:
                         break
-                    apps, _, _ = self._get_paginated(
+                    apps = self._get_all(
                         "/appsec/v1/applications",
                         "applications",
                         params={"name": query_name},
@@ -465,7 +596,7 @@ class VeracodeClient:
                             matched = True
             result = list(found.values())
         else:
-            result, _, _ = self._get_paginated(
+            result = self._get_all(
                 "/appsec/v1/applications",
                 "applications",
                 page_size=page_size,
@@ -477,13 +608,12 @@ class VeracodeClient:
         return result
 
     def list_sandboxes(self, app_guid: str, page_size: int = 500) -> list[dict[str, Any]]:
-        sandboxes, _, _ = self._get_paginated(
-            f"/appsec/v1/applications/{app_guid}/sandboxes",
+        return self._get_all(
+            f"/appsec/v1/applications/{_app(app_guid)}/sandboxes",
             "sandboxes",
             page_size=page_size,
             allow_404=True,
         )
-        return sandboxes
 
     def list_sca_findings(
         self,
@@ -499,7 +629,7 @@ class VeracodeClient:
             params["severity_gte"] = severity_gte
         params = {k: v for k, v in params.items() if k not in SCA_INVALID_PARAMS}
         return self._get_paginated(
-            f"/appsec/v2/applications/{app_guid}/findings",
+            f"/appsec/v2/applications/{_app(app_guid)}/findings",
             "findings",
             params=params,
             page_size=page_size,
@@ -509,16 +639,15 @@ class VeracodeClient:
     def get_application_sbom_cyclonedx(self, app_guid: str) -> Optional[dict[str, Any]]:
         return self._request(
             "GET",
-            f"/srcclr/sbom/v1/targets/{app_guid}/cyclonedx",
+            f"/srcclr/sbom/v1/targets/{_app(app_guid)}/cyclonedx",
             params={"type": "application", "vulnerability": "false"},
             allow_404=True,
-            allow_403=True,
         )
 
     def get_sca_annotations(self, app_guid: str) -> dict[str, list[dict[str, Any]]]:
         payload = self._request(
             "GET",
-            f"/srcclr/v3/applications/{app_guid}/sca_annotations",
+            f"/srcclr/v3/applications/{_app(app_guid)}/sca_annotations",
             params={"annotation_type": "VULNERABILITY"},
             allow_404=True,
         )
@@ -545,7 +674,7 @@ class VeracodeClient:
         }
         result = self._request(
             "POST",
-            f"/srcclr/v3/applications/{app_guid}/sca_annotations",
+            f"/srcclr/v3/applications/{_app(app_guid)}/sca_annotations",
             json_body=body,
         )
         return result or {}
