@@ -499,7 +499,12 @@ class _Context:
 
     @property
     def feed_lists_ga(self) -> bool:
-        return self.feed is not None and any(_identity_matches(e, self.parsed, self.group) for e in self.feed.entries)
+        return self.feed is not None and any(self.same_ga(e) for e in self.feed.entries)
+
+    def same_ga(self, entry: VexEntry) -> bool:
+        if entry.artifact.lower() != self.parsed.artifact_id.lower():
+            return False
+        return not self.group or not entry.group or entry.group.lower() == self.group.lower()
 
     def in_app_stream(self, entry: VexEntry) -> bool:
         stream = entry.stream
@@ -1214,8 +1219,8 @@ class EvidenceResolver:
         )
 
     def _step_conflict(self, ctx: _Context) -> Optional[EvidenceDecision]:
-        if ctx.feed is None:
-            return None
+        if not ctx.feed_lists_ga:
+            return self._legacy_conflict(ctx)
         hits = [e for e in ctx.matching(AFFECTED_STATUSES) if ctx.overlaps_app_stream(e)]
         if not hits:
             return None
@@ -1232,6 +1237,27 @@ class EvidenceResolver:
             vex_url=entry.url,
             resolved_maven_gav=ctx.gav,
             evidence_source=entry.source,
+        )
+
+    def _legacy_conflict(self, ctx: _Context) -> Optional[EvidenceDecision]:
+        legacy = ctx.legacy_all.entries if ctx.legacy_all else []
+        hits = [e for e in legacy if e.status in AFFECTED_STATUSES and ctx.same_ga(e) and ctx.overlaps_app_stream(e)]
+        if not hits:
+            return None
+        entry = _pick(ctx, hits)
+        return EvidenceDecision(
+            matched=False,
+            classification=CONFLICT_AFFECTED_IN_VEX,
+            confidence="MEDIUM",
+            reason_summary=(
+                f"Red Hat legacy CSAF VEX lists {entry.product_label} as {entry.status} for {ctx.gav} ({ctx.cve}); "
+                f"the VEX feed no longer lists this product; do not mitigate"
+            ),
+            vex_status=entry.status,
+            vex_cpe=entry.product_cpe,
+            vex_url=entry.url,
+            resolved_maven_gav=ctx.gav,
+            evidence_source=SOURCE_VEX_LEGACY,
         )
 
     def _step_not_matched(self, ctx: _Context) -> EvidenceDecision:
