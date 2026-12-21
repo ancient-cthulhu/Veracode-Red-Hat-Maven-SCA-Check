@@ -496,6 +496,10 @@ class _Context:
     def gav(self) -> str:
         return f"{self.group}:{self.parsed.artifact_id}" if self.group else self.parsed.artifact_id
 
+    @property
+    def feed_lists_ga(self) -> bool:
+        return self.feed is not None and any(_identity_matches(e, self.parsed, self.group) for e in self.feed.entries)
+
     def in_app_stream(self, entry: VexEntry) -> bool:
         stream = entry.stream
         return stream is not None and any(same_stream(stream, app) for app in self.app_streams)
@@ -967,7 +971,7 @@ class EvidenceResolver:
         app_affected = [e for e in affected if ctx.overlaps_app_stream(e)]
         why = ""
         chosen = best
-        if ctx.feed is None:
+        if not ctx.feed_lists_ga:
             why = ""
         elif not affected:
             why = f"no Red Hat product lists {ctx.gav} as known_affected or under_investigation"
@@ -993,6 +997,11 @@ class EvidenceResolver:
             )
         if ctx.feed is None:
             blocker = f"the Red Hat VEX feed has no document for {ctx.cve} to confirm no product is still affected"
+        elif not ctx.feed_lists_ga:
+            blocker = (
+                f"the Red Hat VEX feed no longer lists {ctx.gav} for {ctx.cve} "
+                f"(the fixed build comes from the legacy /vex/ data only)"
+            )
         else:
             blocker = f"{_products(affected)} list {ctx.gav} as known_affected/under_investigation"
         return EvidenceDecision(
