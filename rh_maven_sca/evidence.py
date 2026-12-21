@@ -60,6 +60,9 @@ FEED_STATUSES = (STATUS_FIXED, STATUS_KNOWN_AFFECTED, STATUS_UNDER_INVESTIGATION
 FLAG_CODE_NOT_PRESENT = "vulnerable_code_not_present"
 
 HOST_FAILURE_LIMIT = 5
+HOST_COOLDOWN = 60.0
+HOST_COOLDOWN_MAX = 600.0
+HOST_MIN_INTERVAL = 0.2
 FETCH_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_AFTER = 60.0
@@ -567,6 +570,7 @@ class EvidenceResolver:
         session: Optional[requests.Session] = None,
         use_legacy_vex: bool = True,
         retry_backoff: float = 1.0,
+        host_interval: float = HOST_MIN_INTERVAL,
     ) -> None:
         self.rules = rules
         self.cache = cache
@@ -575,12 +579,16 @@ class EvidenceResolver:
         self.timeout = timeout
         self.use_legacy_vex = use_legacy_vex
         self.retry_backoff = retry_backoff
+        self.host_interval = max(0.0, host_interval)
         self._injected_session = session
         self._thread_local = threading.local()
         self._state_lock = threading.Lock()
         self._run_memo: dict[str, tuple[bool, Any]] = {}
         self._doc_index: dict[str, Optional[VexDocument]] = {}
         self._host_failures: dict[str, int] = {}
+        self._host_blocked_until: dict[str, float] = {}
+        self._host_block_reason: dict[str, str] = {}
+        self._host_next_send: dict[str, float] = {}
         self.stop_event = threading.Event()
 
     def _pause(self, seconds: float) -> None:
@@ -604,13 +612,41 @@ class EvidenceResolver:
             self._thread_local.session = sess
         return sess
 
-    def _host_blocked(self, host: str) -> bool:
+    def _host_blocked(self, host: str) -> float:
         with self._state_lock:
-            return self._host_failures.get(host, 0) >= HOST_FAILURE_LIMIT
+            return max(0.0, self._host_blocked_until.get(host, 0.0) - time.monotonic())
+
+    def _block_host(self, host: str, seconds: float, reason: str) -> None:
+        with self._state_lock:
+            until = time.monotonic() + seconds
+            if until > self._host_blocked_until.get(host, 0.0):
+                self._host_blocked_until[host] = until
+                self._host_block_reason[host] = reason
 
     def _note_host(self, host: str, ok: bool) -> None:
         with self._state_lock:
-            self._host_failures[host] = 0 if ok else self._host_failures.get(host, 0) + 1
+            if ok:
+                self._host_failures[host] = 0
+                self._host_blocked_until.pop(host, None)
+                return
+            failures = self._host_failures.get(host, 0) + 1
+            self._host_failures[host] = failures
+        if failures >= HOST_FAILURE_LIMIT:
+            cooldown = min(HOST_COOLDOWN_MAX, HOST_COOLDOWN * 2 ** min(failures - HOST_FAILURE_LIMIT, 10))
+            self._block_host(host, cooldown, f"failed {failures} consecutive times (cool-down {cooldown:.0f}s)")
+
+    def _hold_host(self, host: str, seconds: float) -> None:
+        with self._state_lock:
+            start = time.monotonic() + seconds
+            if start > self._host_next_send.get(host, 0.0):
+                self._host_next_send[host] = start
+
+    def _wait_turn(self, host: str) -> None:
+        with self._state_lock:
+            now = time.monotonic()
+            start = max(now, self._host_next_send.get(host, 0.0))
+            self._host_next_send[host] = start + self.host_interval
+        self._pause(start - now)
 
     def _send(self, method: str, url: str, headers: dict[str, str], body: Optional[dict[str, Any]]) -> requests.Response:
         session = self._get_session()
@@ -627,13 +663,14 @@ class EvidenceResolver:
         body: Optional[dict[str, Any]] = None,
     ) -> requests.Response:
         host = urlsplit(url).hostname or ""
-        if self._host_blocked(host):
-            raise EvidenceUnavailable(
-                source, url, f"{host} failed {HOST_FAILURE_LIMIT} consecutive times in this run; not contacted again"
-            )
+        blocked = self._host_blocked(host)
+        if blocked > 0:
+            with self._state_lock:
+                why = self._host_block_reason.get(host, "")
+            raise EvidenceUnavailable(source, url, f"{host} {why}; not contacted again for {blocked:.0f}s")
         problem = ""
         for attempt in range(FETCH_ATTEMPTS):
-            self._pause(0)
+            self._wait_turn(host)
             wait = self.retry_backoff * (attempt + 1)
             try:
                 resp = self._send(method, url, headers, body)
@@ -648,8 +685,10 @@ class EvidenceResolver:
                     delay = parse_retry_after(resp.headers.get("Retry-After"), wait)
                     if delay > MAX_RETRY_AFTER:
                         problem = f"{problem}, Retry-After {delay:.0f}s is longer than {MAX_RETRY_AFTER:.0f}s"
+                        self._block_host(host, delay, f"asked for Retry-After {delay:.0f}s")
                         break
                     wait = max(wait, delay)
+                    self._hold_host(host, delay)
             if attempt + 1 < FETCH_ATTEMPTS:
                 self._pause(wait)
         self._note_host(host, False)
