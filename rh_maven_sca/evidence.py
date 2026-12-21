@@ -90,6 +90,26 @@ RULE_KEYS = frozenset(
     }
 )
 TOP_LEVEL_KEYS = frozenset({"cpe_prefixes", "maven_group_overrides", "cve_overrides"})
+GROUP_MAP_PATH = Path(__file__).resolve().parent / "data" / "redhat_group_map.json"
+_GROUP_MAP: dict[str, str] = {}
+_GROUP_MAP_LOADED: list[bool] = []
+_GROUP_MAP_LOCK = threading.Lock()
+
+
+def default_group_map() -> dict[str, str]:
+    with _GROUP_MAP_LOCK:
+        if not _GROUP_MAP_LOADED:
+            _GROUP_MAP_LOADED.append(True)
+            try:
+                raw = json.loads(GROUP_MAP_PATH.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            groups = raw.get("groups") if isinstance(raw, dict) else None
+            if isinstance(groups, dict):
+                for group, artifacts in groups.items():
+                    if isinstance(group, str) and isinstance(artifacts, list):
+                        _GROUP_MAP.update((a.lower(), group) for a in artifacts if isinstance(a, str))
+        return _GROUP_MAP
 
 
 def _rule_error(index: int, message: str) -> ValueError:
@@ -1134,7 +1154,14 @@ class EvidenceResolver:
         legacy_groups = sorted({e.group for e in legacy if e.artifact.lower() == art and e.group})
         if legacy_groups:
             return legacy_groups
-        return self._osv_groups_from_advisories(ctx.cve, art)
+        return self._osv_groups_from_advisories(ctx.cve, art) or self._mapped_groups(art)
+
+    def _mapped_groups(self, artifact_lower: str) -> list[str]:
+        for key, value in self.rules.maven_group_overrides.items():
+            if key.lower() == artifact_lower and value:
+                return [value]
+        group = default_group_map().get(artifact_lower)
+        return [group] if group else []
 
     def _osv_groups_from_advisories(self, cve: str, artifact_lower: str) -> list[str]:
         record = self.fetch_osv_vuln(cve)
