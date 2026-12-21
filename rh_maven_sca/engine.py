@@ -25,6 +25,7 @@ from .parser import (
 from .textfile import read_json
 from .veracode_client import (
     RunInterrupted,
+    RE_UUID,
     VeracodeApiError,
     VeracodeAuthError,
     VeracodeClient,
@@ -43,7 +44,6 @@ LEDGER_LOCK_SECONDS = 30.0
 FAILED_EXECUTION = frozenset({"FAILED", "FAILED_UNKNOWN", "INTERRUPTED"})
 HEALTHY_RECON = frozenset({"OK", "NO_SCAN", "SKIPPED", "NO_SBOM"})
 RE_EPOCH = re.compile(r"^\d{9,14}(?:\.\d+)?$")
-RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 RE_HISTORY_TS = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$",
     re.IGNORECASE,
