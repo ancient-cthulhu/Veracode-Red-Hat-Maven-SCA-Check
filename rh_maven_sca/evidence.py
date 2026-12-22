@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ import re
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import unquote, urlsplit
@@ -26,15 +27,17 @@ from .parser import (
     same_redhat_line,
     same_stream,
     split_redhat_version,
+    stream_matches_rule_cpe,
     veracode_version_candidates,
 )
-from .textfile import read_json
+from .textfile import loads_json, read_json
 from .veracode_client import USER_AGENT, RunInterrupted, parse_retry_after
 
 RH_VEX_FEED_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex-feed/{year}/{cve_lower}.json"
 RH_VEX_LEGACY_URL_TEMPLATE = "https://security.access.redhat.com/data/csaf/v2/vex/{year}/{cve_lower}.json"
 RH_VEX_URL_TEMPLATE = RH_VEX_FEED_URL_TEMPLATE
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
+OSV_QUERY_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{vuln_id}"
 
 RULE_OVERRIDE = "RULE_OVERRIDE"
@@ -66,6 +69,7 @@ HOST_MIN_INTERVAL = 0.2
 FETCH_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRY_AFTER = 60.0
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 NOT_FOUND_TTL = 6 * 3600.0
 META_KEYS = ("saved_at", "etag", "last_modified")
 PAUSE_SLICE = 0.25
@@ -82,6 +86,7 @@ RULE_KEYS = frozenset(
         "id",
         "enabled",
         "cve",
+        "group_id",
         "artifact_regex",
         "filename_regex",
         "min_real_version",
@@ -130,6 +135,11 @@ def _unknown_keys(keys: Iterable[str], allowed: frozenset[str]) -> list[str]:
     return sorted(k for k in keys if k not in allowed and not k.startswith("_") and k not in ("comment", "description"))
 
 
+def _valid_product_cpe(value: str) -> bool:
+    stream = parse_product_cpe(value)
+    return stream is not None and bool(stream.product)
+
+
 def _validate_override(index: int, rule: Any) -> dict[str, Any]:
     if not isinstance(rule, dict):
         raise _rule_error(index, "must be an object")
@@ -149,6 +159,9 @@ def _validate_override(index: int, rule: Any) -> dict[str, Any]:
                 re.compile(rule[key], re.IGNORECASE)
             except re.error as exc:
                 raise _rule_error(index, f"invalid {key} {rule[key]!r}: {exc}") from exc
+    cpe_value = (rule.get("cpe") or "").strip()
+    if cpe_value and not _valid_product_cpe(cpe_value):
+        raise _rule_error(index, f"'cpe' {cpe_value!r} is not a Red Hat product CPE (cpe:/a:redhat:<product>[:<version>])")
     return dict(rule)
 
 
@@ -176,7 +189,7 @@ class RuleBook:
         if not isinstance(cpes, list) or not all(isinstance(c, str) for c in cpes):
             raise ValueError("'cpe_prefixes' must be a list of strings")
         for cpe in cpes:
-            if parse_product_cpe(cpe) is None:
+            if not _valid_product_cpe(cpe):
                 raise ValueError(f"'cpe_prefixes' entry {cpe!r} is not a Red Hat CPE (cpe:/a:redhat:<product>[:<version>])")
         groups = _field(raw, "maven_group_overrides", {})
         if not isinstance(groups, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in groups.items()):
@@ -186,7 +199,7 @@ class RuleBook:
             raise ValueError("'cve_overrides' must be a list")
         validated = [_validate_override(i, rule) for i, rule in enumerate(overrides)]
         return cls(
-            cpe_prefixes=tuple(cpes),
+            cpe_prefixes=tuple(c.strip().lower() for c in cpes),
             maven_group_overrides=dict(groups),
             cve_overrides=[r for r in validated if r.get("enabled", True)],
         )
@@ -221,6 +234,15 @@ class EvidenceUnavailable(Exception):
         self.detail = detail
 
 
+def _private_mkdir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
 class DiskJsonCache:
     def __init__(self, root: Optional[Path], ttl_seconds: int = 86400) -> None:
         self.root = Path(root) if root is not None else None
@@ -229,7 +251,7 @@ class DiskJsonCache:
         self._key_locks: dict[str, threading.Lock] = {}
         self._mem: dict[str, dict[str, Any]] = {}
         if self.root is not None:
-            self.root.mkdir(parents=True, exist_ok=True)
+            _private_mkdir(self.root)
 
     def lock_for(self, namespace: str, key: str) -> threading.Lock:
         mem_key = f"{namespace}:{key}"
@@ -284,7 +306,7 @@ class DiskJsonCache:
     def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
         tmp_path: Optional[Path] = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _private_mkdir(path.parent)
             fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
             tmp_path = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -389,6 +411,40 @@ class VexDocument:
     source: str
     url: str
     entries: list[VexEntry]
+
+
+_VEX_ENTRY_FIELDS = tuple(f.name for f in dataclasses.fields(VexEntry))
+
+
+def _compact_vex_body(doc: VexDocument, compact_not_affected: bool) -> dict[str, Any]:
+    kept: list[dict[str, str]] = []
+    seen_ga: set[tuple[str, str]] = set()
+    for entry in doc.entries:
+        if compact_not_affected and entry.status == STATUS_KNOWN_NOT_AFFECTED:
+            ga = (entry.group, entry.artifact)
+            if not entry.group or ga in seen_ga:
+                continue
+            seen_ga.add(ga)
+            kept.append({"status": STATUS_KNOWN_NOT_AFFECTED, "group": entry.group, "artifact": entry.artifact})
+        else:
+            kept.append(asdict(entry))
+    return {"__vex_index__": 1, "entries": kept}
+
+
+def _vex_from_compact(body: dict[str, Any], source: str, url: str, statuses: Iterable[str]) -> VexDocument:
+    wanted = set(statuses)
+    entries: list[VexEntry] = []
+    for item in body.get("entries") or []:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "")
+        if status not in wanted:
+            continue
+        values = {k: str(item.get(k) or "") for k in _VEX_ENTRY_FIELDS}
+        values["source"] = values["source"] or source
+        values["url"] = values["url"] or url
+        entries.append(VexEntry(**values))
+    return VexDocument(source=source, url=url, entries=entries)
 
 
 def _parse_maven_purl(purl: str) -> Optional[tuple[str, str, str, str, str]]:
@@ -559,6 +615,16 @@ class _Context:
         grp = group if group is not None else self.group
         return [e for e in self.vex_entries(statuses) if _identity_matches(e, self.parsed, grp)]
 
+    def matching_legacy_affected(self, group: Optional[str] = None) -> list[VexEntry]:
+        if self.legacy_all is None:
+            return []
+        grp = group if group is not None else self.group
+        return [
+            e
+            for e in self.legacy_all.entries
+            if e.status in AFFECTED_STATUSES and _identity_matches(e, self.parsed, grp)
+        ]
+
     @property
     def gav(self) -> str:
         return f"{self.group}:{self.parsed.artifact_id}" if self.group else self.parsed.artifact_id
@@ -566,6 +632,12 @@ class _Context:
     @property
     def feed_lists_ga(self) -> bool:
         return self.feed is not None and any(self.same_ga(e) for e in self.feed.entries)
+
+    @property
+    def feed_covers_app_ga(self) -> bool:
+        if self.feed is None or not self.app_streams:
+            return self.feed_lists_ga
+        return any(self.same_ga(e) and self.overlaps_app_stream(e) for e in self.feed.entries)
 
     def same_ga(self, entry: VexEntry) -> bool:
         if entry.artifact.lower() != self.parsed.artifact_id.lower():
@@ -720,6 +792,9 @@ class EvidenceResolver:
             except requests.RequestException as exc:
                 problem = f"{type(exc).__name__}: {exc}"
             else:
+                if len(resp.content or b"") > MAX_RESPONSE_BYTES:
+                    self._note_host(host, False)
+                    raise EvidenceUnavailable(source, url, f"response larger than {MAX_RESPONSE_BYTES} bytes")
                 if resp.status_code not in RETRY_STATUSES:
                     self._note_host(host, resp.status_code in (200, 304, 404))
                     return resp
@@ -739,8 +814,9 @@ class EvidenceResolver:
 
     def _json_body(self, source: str, url: str, resp: requests.Response) -> Any:
         try:
-            return resp.json()
-        except (ValueError, RecursionError) as exc:
+            text = resp.text if isinstance(getattr(resp, "text", None), str) else (resp.content or b"").decode("utf-8")
+            return loads_json(text) if text else resp.json()
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise EvidenceUnavailable(source, url, f"invalid JSON in HTTP 200 response ({exc})") from exc
 
     def _download(
@@ -750,12 +826,13 @@ class EvidenceResolver:
         url: str,
         headers: dict[str, str],
         body: Optional[dict[str, Any]],
+        paginate_osv: bool = True,
     ) -> tuple[int, Any, requests.Response]:
         resp = self._request(source, method, url, headers, body)
         if resp.status_code != 200:
             return resp.status_code, None, resp
         data = self._json_body(source, url, resp)
-        if method != "POST" or body is None or not isinstance(data, dict):
+        if not paginate_osv or method != "POST" or body is None or not isinstance(data, dict) or "results" in data:
             return 200, data, resp
         vulns = list(data.get("vulns") or [])
         token = data.get("next_page_token")
@@ -844,20 +921,114 @@ class EvidenceResolver:
                 self._run_memo[memo_key] = (data is not None, data)
         return data
 
-    def _vex_document(self, source: str, namespace: str, template: str, ctx: _Context, statuses: Iterable[str]) -> tuple[Optional[VexDocument], str]:
+    def _vex_document(
+        self, source: str, namespace: str, template: str, ctx: _Context, statuses: Iterable[str]
+    ) -> tuple[Optional[VexDocument], str]:
         url = template.format(year=ctx.year, cve_lower=ctx.cve.lower())
+        compact_not_affected = namespace == "rh_vex_legacy"
+        with self._state_lock:
+            if url in self._doc_index:
+                return self._doc_index[url], url
         with self.cache.lock_for(f"index_{namespace}", ctx.cve):
             with self._state_lock:
                 if url in self._doc_index:
                     return self._doc_index[url], url
-            doc = self._fetch(source, namespace, ctx.cve, url, revalidate=True, memo=False)
-            if doc is not None and not isinstance(doc, dict):
-                raise EvidenceUnavailable(source, url, "document is not a JSON object")
-            indexed = None if doc is None else index_vex_document(doc, ctx.cve, source, url, statuses)
-            del doc
+            with self.cache.lock_for(namespace, ctx.cve):
+                record = self.cache.read_record(namespace, ctx.cve)
+                indexed = self._load_or_refresh_vex(
+                    record, source, namespace, ctx.cve, url, statuses, compact_not_affected
+                )
             with self._state_lock:
                 self._doc_index[url] = indexed
             return indexed, url
+
+    def _decode_vex_record(
+        self,
+        record: dict[str, Any],
+        source: str,
+        namespace: str,
+        cve: str,
+        url: str,
+        statuses: Iterable[str],
+        compact_not_affected: bool,
+    ) -> Optional[VexDocument]:
+        body = record.get("body")
+        if body is None:
+            return None
+        if not isinstance(body, dict):
+            raise EvidenceUnavailable(source, url, "document is not a JSON object")
+        if body.get("__vex_index__") == 1:
+            return _vex_from_compact(body, source, url, statuses)
+        indexed = index_vex_document(body, cve, source, url, statuses)
+        if self.cache.root is not None:
+            self.cache.write_record(
+                namespace,
+                cve,
+                {
+                    "saved_at": float(record.get("saved_at") or time.time()),
+                    "url": str(record.get("url") or url),
+                    "etag": str(record.get("etag") or ""),
+                    "last_modified": str(record.get("last_modified") or ""),
+                    "body": _compact_vex_body(indexed, compact_not_affected),
+                },
+            )
+        return indexed
+
+    def _load_or_refresh_vex(
+        self,
+        record: Optional[dict[str, Any]],
+        source: str,
+        namespace: str,
+        cve: str,
+        url: str,
+        statuses: Iterable[str],
+        compact_not_affected: bool,
+    ) -> Optional[VexDocument]:
+        if self.offline:
+            if record is None:
+                raise EvidenceUnavailable(source, url, "offline mode and no cached copy")
+            return self._decode_vex_record(record, source, namespace, cve, url, statuses, compact_not_affected)
+        if record is not None and record.get("status") == 404:
+            if time.time() - float(record.get("saved_at") or 0) <= NOT_FOUND_TTL:
+                return None
+            record = None
+        headers: dict[str, str] = {}
+        if record is not None:
+            if record.get("etag"):
+                headers["If-None-Match"] = str(record["etag"])
+            if record.get("last_modified"):
+                headers["If-Modified-Since"] = str(record["last_modified"])
+        status, data, resp = self._download(source, "GET", url, headers, None)
+        if status == 304 and record is not None:
+            fields: dict[str, Any] = {"saved_at": time.time()}
+            for field_name, header in (("etag", "ETag"), ("last_modified", "Last-Modified")):
+                if resp.headers.get(header):
+                    fields[field_name] = resp.headers.get(header)
+            self.cache.update_meta(namespace, cve, fields)
+            record = dict(record, **fields)
+            return self._decode_vex_record(record, source, namespace, cve, url, statuses, compact_not_affected)
+        if status == 404:
+            self.cache.write_record(namespace, cve, {"saved_at": time.time(), "url": url, "status": 404, "body": None})
+            return None
+        if status != 200:
+            raise EvidenceUnavailable(source, url, f"HTTP {status}")
+        if not isinstance(data, dict):
+            raise EvidenceUnavailable(source, url, "document is not a JSON object")
+        indexed = index_vex_document(data, cve, source, url, statuses)
+        stored_body = _compact_vex_body(indexed, compact_not_affected) if self.cache.root is not None else data
+        del data
+        self.cache.write_record(
+            namespace,
+            cve,
+            {
+                "saved_at": time.time(),
+                "url": url,
+                "etag": resp.headers.get("ETag", ""),
+                "last_modified": resp.headers.get("Last-Modified", ""),
+                "body": stored_body,
+            },
+        )
+        return indexed
 
     def fetch_redhat_vex(self, cve_name: str) -> tuple[Optional[dict[str, Any]], str]:
         match = RE_CVE.match((cve_name or "").strip())
@@ -865,7 +1036,11 @@ class EvidenceResolver:
             return None, ""
         cve = cve_name.strip().upper()
         url = RH_VEX_FEED_URL_TEMPLATE.format(year=match.group(1), cve_lower=cve.lower())
-        data = self._fetch(SOURCE_VEX_FEED, "rh_vex_feed", cve, url, revalidate=True, memo=False)
+        if self.offline and self.cache.read_record("rh_vex_feed_raw", cve) is None:
+            existing = self.cache.read_record("rh_vex_feed", cve)
+            if existing is not None and isinstance(existing.get("body"), dict) and "__vex_index__" not in existing["body"]:
+                return existing["body"], url
+        data = self._fetch(SOURCE_VEX_FEED, "rh_vex_feed_raw", cve, url, revalidate=True, memo=False)
         return (data if isinstance(data, dict) else None), url
 
     def query_osv(self, group_id: str, artifact_id: str, version: str) -> Optional[list[dict[str, Any]]]:
@@ -877,6 +1052,75 @@ class EvidenceResolver:
         if not isinstance(data, dict):
             raise EvidenceUnavailable(SOURCE_OSV, OSV_QUERY_URL, "unexpected JSON shape")
         return [v for v in data.get("vulns") or [] if isinstance(v, dict)]
+
+    def _hydrate_osv_vulns(self, stub_vulns: list[Any]) -> list[dict[str, Any]]:
+        hydrated: list[dict[str, Any]] = []
+        for item in stub_vulns:
+            if not isinstance(item, dict):
+                continue
+            if "aliases" in item or "affected" in item:
+                hydrated.append(item)
+                continue
+            vuln_id = str(item.get("id") or "").strip()
+            if not vuln_id:
+                continue
+            full = self.fetch_osv_vuln(vuln_id)
+            hydrated.append(full if isinstance(full, dict) else item)
+        return hydrated
+
+    def query_osv_batch(self, group_id: str, artifact_id: str, versions: list[str]) -> dict[str, list[dict[str, Any]]]:
+        package = f"{group_id}:{artifact_id}"
+        unique_versions: list[str] = []
+        for v in versions:
+            if v and v not in unique_versions:
+                unique_versions.append(v)
+        results: dict[str, list[dict[str, Any]]] = {}
+        missing: list[str] = []
+        for version in unique_versions:
+            cache_key = f"{package}@{version}"
+            memo_key = f"osv_query:{cache_key}"
+            with self._state_lock:
+                if memo_key in self._run_memo:
+                    cached_body = self._run_memo[memo_key][1]
+                    results[version] = [v for v in (cached_body or {}).get("vulns") or [] if isinstance(v, dict)]
+                    continue
+            record = self.cache.read_record("osv_query", cache_key)
+            if record is not None and (self.offline or self.cache.is_fresh(record)):
+                body = record.get("body") or {}
+                self._remember(memo_key, body)
+                results[version] = [v for v in (body if isinstance(body, dict) else {}).get("vulns") or [] if isinstance(v, dict)]
+            elif self.offline:
+                raise EvidenceUnavailable(SOURCE_OSV, OSV_QUERY_URL, "offline mode and no cached copy")
+            else:
+                missing.append(version)
+        if not missing:
+            return results
+        if len(missing) == 1 or self._injected_session is not None:
+            for version in missing:
+                results[version] = self.query_osv(group_id, artifact_id, version) or []
+            return results
+        batch_body = {
+            "queries": [{"package": {"name": package, "ecosystem": "Maven"}, "version": v} for v in missing]
+        }
+        status, payload, _ = self._download(SOURCE_OSV, "POST", OSV_QUERY_BATCH_URL, {}, batch_body, paginate_osv=False)
+        if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            for version in missing:
+                results[version] = self.query_osv(group_id, artifact_id, version) or []
+            return results
+        batch_results = payload["results"]
+        if len(batch_results) != len(missing):
+            raise EvidenceUnavailable(SOURCE_OSV, OSV_QUERY_BATCH_URL, "mismatched batch response length")
+        for version, slot in zip(missing, batch_results):
+            if not isinstance(slot, dict) or slot.get("next_page_token"):
+                results[version] = self.query_osv(group_id, artifact_id, version) or []
+                continue
+            hydrated = self._hydrate_osv_vulns(list(slot.get("vulns") or []))
+            body_obj = {"vulns": hydrated}
+            cache_key = f"{package}@{version}"
+            self.cache.write_record("osv_query", cache_key, {"saved_at": time.time(), "url": OSV_QUERY_BATCH_URL, "body": body_obj})
+            self._remember(f"osv_query:{cache_key}", body_obj)
+            results[version] = hydrated
+        return results
 
     def fetch_osv_vuln(self, vuln_id: str) -> Optional[dict[str, Any]]:
         if not RE_OSV_ID.fullmatch(vuln_id or ""):
@@ -893,7 +1137,8 @@ class EvidenceResolver:
         app_cpe_prefixes: tuple[str, ...] = (),
     ) -> EvidenceDecision:
         cve = (cve_name or "").strip().upper()
-        override = self._match_override(cve, parsed)
+        app_streams = self._app_streams(app_cpe_prefixes)
+        override = self._match_override(cve, parsed, app_streams)
         if override is not None:
             return override
         match = RE_CVE.match(cve)
@@ -910,7 +1155,7 @@ class EvidenceResolver:
             year=match.group(1),
             parsed=parsed,
             veracode_version=(veracode_version or "").strip(),
-            app_streams=self._app_streams(app_cpe_prefixes),
+            app_streams=app_streams,
             jar_rh=split_redhat_version(parsed.real_version),
         )
         try:
@@ -931,6 +1176,9 @@ class EvidenceResolver:
         if listed is not None:
             return listed
         fixed = self._step_fixed(ctx)
+        listed_legacy = self._step_exact_build_affected(ctx)
+        if listed_legacy is not None:
+            return listed_legacy
         if fixed is not None and fixed.matched:
             return fixed
         osv = self._step_osv_miscataloged(ctx)
@@ -1017,7 +1265,10 @@ class EvidenceResolver:
 
     def _step_exact_build_affected(self, ctx: _Context) -> Optional[EvidenceDecision]:
         real = ctx.parsed.real_version.lower()
-        hits = [e for e in ctx.matching(AFFECTED_STATUSES) if e.purl_type.lower() == "jar" and e.version.lower() == real]
+        candidates = list(ctx.matching(AFFECTED_STATUSES))
+        if not ctx.feed_covers_app_ga:
+            candidates.extend(ctx.matching_legacy_affected())
+        hits = [e for e in candidates if e.version.lower() == real]
         if not hits:
             return None
         entry = _pick(ctx, hits)
@@ -1236,12 +1487,14 @@ class EvidenceResolver:
             return [parsed.group_id]
         art = parsed.artifact_id.lower()
         vex_groups = self._major_compatible_groups(
-            ctx, sorted({e.group for e in ctx.vex_entries(FEED_STATUSES) if e.artifact.lower() == art and e.group}))
+            ctx, sorted({e.group for e in ctx.vex_entries(FEED_STATUSES) if e.artifact.lower() == art and e.group})
+        )
         if vex_groups:
             return vex_groups
         legacy = ctx.legacy_all.entries if ctx.legacy_all else []
         legacy_groups = self._major_compatible_groups(
-            ctx, sorted({e.group for e in legacy if e.artifact.lower() == art and e.group}))
+            ctx, sorted({e.group for e in legacy if e.artifact.lower() == art and e.group})
+        )
         if legacy_groups:
             return legacy_groups
         return self._osv_groups_from_advisories(ctx.cve, art) or self._mapped_groups(art)
@@ -1281,12 +1534,25 @@ class EvidenceResolver:
 
     def _osv_outcome(self, ctx: _Context, group: str) -> Optional[tuple[str, dict[str, Any]]]:
         parsed = ctx.parsed
-        real = self.query_osv(group, parsed.artifact_id, parsed.upstream_version) or []
+        vc_candidates = veracode_version_candidates(ctx.veracode_version)
+        if self.offline or self._injected_session is not None:
+            real = self.query_osv(group, parsed.artifact_id, parsed.upstream_version) or []
+            real_hit = next((v for v in real if _osv_matches_cve(v, ctx.cve)), None)
+            if real_hit is not None:
+                return "real_affected", real_hit
+            for candidate in vc_candidates:
+                vulns = self.query_osv(group, parsed.artifact_id, candidate) or []
+                hit = next((v for v in vulns if _osv_matches_cve(v, ctx.cve)), None)
+                if hit is not None:
+                    return "veracode_affected", hit
+            return None
+        queried = self.query_osv_batch(group, parsed.artifact_id, [parsed.upstream_version] + vc_candidates)
+        real = queried.get(parsed.upstream_version, [])
         real_hit = next((v for v in real if _osv_matches_cve(v, ctx.cve)), None)
         if real_hit is not None:
             return "real_affected", real_hit
-        for candidate in veracode_version_candidates(ctx.veracode_version):
-            vulns = self.query_osv(group, parsed.artifact_id, candidate) or []
+        for candidate in vc_candidates:
+            vulns = queried.get(candidate, [])
             hit = next((v for v in vulns if _osv_matches_cve(v, ctx.cve)), None)
             if hit is not None:
                 return "veracode_affected", hit
@@ -1299,7 +1565,10 @@ class EvidenceResolver:
         fixed = _osv_fixed_version(vuln, package, parsed.upstream_version)
         blockers: list[VexEntry] = []
         for candidate in [group] + [g for g in groups if g != group]:
-            for entry in ctx.matching(AFFECTED_STATUSES, group=candidate):
+            candidate_entries = ctx.matching(AFFECTED_STATUSES, group=candidate)
+            if not ctx.feed_covers_app_ga:
+                candidate_entries = candidate_entries + ctx.matching_legacy_affected(group=candidate)
+            for entry in candidate_entries:
                 if ctx.overlaps_app_stream(entry) and entry not in blockers:
                     blockers.append(entry)
         if blockers:
@@ -1324,6 +1593,7 @@ class EvidenceResolver:
                 resolved_maven_gav=package,
                 evidence_source=SOURCE_OSV,
             )
+        active_vex_url = ctx.feed_url if ctx.feed is not None else (ctx.legacy_url if ctx.legacy is not None else "")
         return EvidenceDecision(
             matched=True,
             classification=RH_MISCATALOGED_VERSION_FIXED,
@@ -1333,8 +1603,8 @@ class EvidenceResolver:
                 f"affected by {ctx.cve}; the Red Hat build's upstream version {parsed.upstream_version} is not affected in OSV"
                 + (f" (fixed in {fixed})" if fixed else "")
             ),
-            vex_status="not_listed" if ctx.feed is None else "no_matching_entry",
-            vex_url=ctx.feed_url if ctx.feed is not None else "",
+            vex_status="not_listed" if (ctx.feed is None and ctx.legacy is None) else "no_matching_entry",
+            vex_url=active_vex_url,
             osv_vuln_id=vuln_id,
             osv_fixed_version=fixed,
             osv_veracode_affected=True,
@@ -1344,7 +1614,7 @@ class EvidenceResolver:
         )
 
     def _step_conflict(self, ctx: _Context) -> Optional[EvidenceDecision]:
-        if not ctx.feed_lists_ga:
+        if not ctx.feed_covers_app_ga:
             return self._legacy_conflict(ctx)
         hits = [e for e in ctx.matching(AFFECTED_STATUSES) if ctx.overlaps_app_stream(e)]
         if not hits:
@@ -1392,13 +1662,14 @@ class EvidenceResolver:
             detail = f"Red Hat publishes no CSAF VEX for {ctx.cve}"
         else:
             detail = f"no Red Hat VEX fixed entry for this build and no OSV miscataloged-version proof for {ctx.cve}"
+        active_vex_url = ctx.feed_url if ctx.feed is not None else (ctx.legacy_url if ctx.legacy is not None else "")
         return EvidenceDecision(
             matched=False,
             classification=NOT_MATCHED,
             confidence="NONE",
             reason_summary=f"{ctx.parsed.raw_filename}: {detail}",
             vex_status="not_found" if ctx.feed is None and ctx.legacy is None else "no_matching_entry",
-            vex_url=ctx.feed_url if ctx.feed is not None else "",
+            vex_url=active_vex_url,
             resolved_maven_gav=ctx.gav,
         )
 
@@ -1428,9 +1699,14 @@ class EvidenceResolver:
             evidence_source=exc.source,
         )
 
-    def _match_override(self, cve: str, parsed: ParsedArtifact) -> Optional[EvidenceDecision]:
+    def _match_override(
+        self, cve: str, parsed: ParsedArtifact, app_streams: tuple[ProductStream, ...]
+    ) -> Optional[EvidenceDecision]:
         for rule in self.rules.cve_overrides:
             if str(rule.get("cve", "")).strip().upper() != cve:
+                continue
+            rule_group = str(rule.get("group_id") or "").strip().lower()
+            if rule_group and (parsed.group_id or "").lower() != rule_group:
                 continue
             art_regex = rule.get("artifact_regex")
             if art_regex and not re.search(art_regex, parsed.artifact_id, re.IGNORECASE):
@@ -1441,6 +1717,11 @@ class EvidenceResolver:
             min_ver = rule.get("min_real_version")
             if min_ver and compare_versions(parsed.real_version, str(min_ver)) < 0:
                 continue
+            rule_cpe = str(rule.get("cpe") or "").strip().lower()
+            if rule_cpe:
+                rule_stream = parse_product_cpe(rule_cpe)
+                if rule_stream is None or not stream_matches_rule_cpe(rule_stream, app_streams):
+                    continue
             return EvidenceDecision(
                 matched=True,
                 classification=str(rule.get("classification") or RULE_OVERRIDE),
@@ -1448,7 +1729,7 @@ class EvidenceResolver:
                 reason_summary=str(rule.get("notes") or f"Matched curated Red Hat override rule {rule.get('id', 'custom')}"),
                 vex_status=str(rule.get("vex_status") or "override"),
                 vex_justification=str(rule.get("justification") or ""),
-                vex_cpe=str(rule.get("cpe") or ""),
+                vex_cpe=rule_cpe,
                 vex_url=str(rule.get("vex_url") or ""),
                 rhsa_url=str(rule.get("rhsa_url") or ""),
                 resolved_maven_gav=f"{parsed.group_id}:{parsed.artifact_id}" if parsed.group_id else parsed.artifact_id,

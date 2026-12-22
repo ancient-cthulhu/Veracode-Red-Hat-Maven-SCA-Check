@@ -9,10 +9,18 @@ from urllib.parse import unquote
 
 RE_ARCHIVE_EXT = re.compile(r"\.(?:jar|war|ear|zip|pom)$", re.IGNORECASE)
 
-RE_REDHAT_TAIL = re.compile(
-    r"(?P<sep>[.-])(?P<qual>"
+_REDHAT_QUAL_PATTERN = (
     r"(?:(?:fuse|amq|eap|rhel\d+)(?:[.-](?:jdk\d+|sb\d+|\d+(?:_\d+)*))*[.-]|0\d{2,}[.-])?"
-    r"(?:redhat|jbossorg)[-.](?:\d+-rhsso-)?(?P<build>\d+))$",
+    r"(?:redhat|jbossorg)[-.](?:\d+-rhsso-)?(?P<build>\d+)"
+)
+
+RE_REDHAT_TAIL = re.compile(
+    rf"(?P<sep>[.-])(?P<qual>{_REDHAT_QUAL_PATTERN})$",
+    re.IGNORECASE,
+)
+
+RE_REDHAT_WITH_CLASSIFIER = re.compile(
+    rf"^(?P<base>.+?[.-]{_REDHAT_QUAL_PATTERN})-(?P<classifier>[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*)$",
     re.IGNORECASE,
 )
 
@@ -42,8 +50,11 @@ KNOWN_CLASSIFIERS: tuple[str, ...] = (
     "linux-s390_64",
     "osx-x86_64",
     "osx-aarch_64",
+    "osx-aarch64",
     "windows-x86_64",
+    "win-x86_64",
     "test-sources",
+    "jar-with-dependencies",
     "sources",
     "javadoc",
     "tests",
@@ -52,6 +63,9 @@ KNOWN_CLASSIFIERS: tuple[str, ...] = (
     "runner",
     "classes",
     "nodeps",
+    "native",
+    "uber",
+    "all",
 )
 
 KNOWN_VERSION_WORDS = frozenset(
@@ -156,6 +170,11 @@ DEFAULT_MAVEN_GROUPS: dict[str, str] = {
     "kafka-clients": "org.apache.kafka",
 }
 
+PRODUCT_ALIASES: dict[str, str] = {
+    "camel_quarkus": "apache_camel_quarkus",
+    "camel_spring_boot": "apache_camel_spring_boot",
+}
+
 
 @dataclass(frozen=True)
 class RedHatVersion:
@@ -250,8 +269,15 @@ def _split_filename(filename: str) -> Optional[tuple[str, str, str, Optional[Red
     ext = RE_ARCHIVE_EXT.search(filename)
     if not ext:
         return None
-    stem, classifier = _strip_classifier(filename[: ext.start()])
+    raw_stem = filename[: ext.start()]
+    stem, classifier = _strip_classifier(raw_stem)
     tail = RE_REDHAT_TAIL.search(stem)
+    if tail is None and not classifier:
+        embedded = RE_REDHAT_WITH_CLASSIFIER.match(raw_stem)
+        if embedded and not re.search(r"^(?:redhat|jbossorg)[-.]\d+$", embedded.group("classifier"), re.IGNORECASE):
+            stem = embedded.group("base")
+            classifier = embedded.group("classifier")
+            tail = RE_REDHAT_TAIL.search(stem)
     if tail:
         head = split_artifact_version(stem[: tail.start()])
         if head is None:
@@ -521,10 +547,23 @@ def parse_maven_version(version: str) -> _ListItem:
 
     for i, char in enumerate(text):
         if char == ".":
-            current.append(0 if i == start else _parse_item(is_digit, text[start:i]))
+            if i == start:
+                current.append(0)
+            elif not is_digit:
+                if current:
+                    current = open_sublist()
+                current.append(_parse_item(False, text[start:i]))
+                current = open_sublist()
+            else:
+                current.append(_parse_item(True, text[start:i]))
             start = i + 1
         elif char == "-":
-            current.append(0 if i == start else _parse_item(is_digit, text[start:i]))
+            if i == start:
+                current.append(0)
+            else:
+                if not is_digit and current:
+                    current = open_sublist()
+                current.append(_parse_item(is_digit, text[start:i]))
             start = i + 1
             current = open_sublist()
         elif char in _DIGITS:
@@ -595,6 +634,7 @@ def looks_like_quarkus_artifact(filename: str) -> bool:
 
 REDHAT_CPE_PREFIX = "cpe:/a:redhat:"
 RE_MAJOR_MINOR = re.compile(r"^(\d+)\.(\d+)")
+RE_MAJOR_ONLY = re.compile(r"^\d+$")
 RE_MAJOR = re.compile(r"^(\d+)")
 QUARKUS_PLATFORM_ARTIFACTS = frozenset(
     {a for a, g in DEFAULT_MAVEN_GROUPS.items() if g == "io.quarkus" and a != "quarkus-security"}
@@ -615,10 +655,19 @@ EAP_PRODUCTS: tuple[str, ...] = (
 EAP_SHARED_PREFIXES: tuple[str, ...] = ("jboss-", "wildfly-", "undertow-", "resteasy-")
 
 
+def canonical_product_name(product: str) -> str:
+    lower = (product or "").strip().lower()
+    return PRODUCT_ALIASES.get(lower, lower)
+
+
 @dataclass(frozen=True)
 class ProductStream:
     product: str
     version: str = ""
+
+    @property
+    def canonical_product(self) -> str:
+        return canonical_product_name(self.product)
 
     @property
     def cpe(self) -> str:
@@ -628,6 +677,10 @@ class ProductStream:
     @property
     def has_minor(self) -> bool:
         return bool(RE_MAJOR_MINOR.match(self.version))
+
+    @property
+    def has_major_only(self) -> bool:
+        return bool(RE_MAJOR_ONLY.match(self.version))
 
 
 def parse_product_cpe(cpe: str) -> Optional[ProductStream]:
@@ -640,17 +693,36 @@ def parse_product_cpe(cpe: str) -> Optional[ProductStream]:
 
 
 def same_stream(entry: ProductStream, app: ProductStream) -> bool:
-    return bool(app.product) and entry.product == app.product and app.has_minor and entry.version == app.version
+    if not app.product or entry.canonical_product != app.canonical_product or not app.has_minor:
+        return False
+    if entry.version == app.version:
+        return True
+    return entry.has_major_only and app.version.startswith(entry.version + ".")
 
 
 def overlapping_stream(entry: ProductStream, app: ProductStream) -> bool:
     if not app.product:
         return True
-    if entry.product != app.product:
+    if entry.canonical_product != app.canonical_product:
         return False
     if not app.version or not entry.version or entry.version == app.version:
         return True
     return entry.version.startswith(app.version + ".") or app.version.startswith(entry.version + ".")
+
+
+def stream_matches_rule_cpe(rule_stream: ProductStream, app_streams: Iterable[ProductStream]) -> bool:
+    for app in app_streams:
+        if not app.product or app.canonical_product != rule_stream.canonical_product:
+            continue
+        if not rule_stream.version:
+            return True
+        if rule_stream.has_minor and app.version == rule_stream.version:
+            return True
+        if rule_stream.has_major_only and (
+            app.version == rule_stream.version or app.version.startswith(rule_stream.version + ".")
+        ):
+            return True
+    return False
 
 
 def _major_minor(version: str) -> str:
@@ -680,7 +752,7 @@ def _classify_artifact(group: Optional[str], artifact_id: str, upstream: str, fa
         signals.strong.append(ProductStream("apache_camel_quarkus", minor))
     elif art.startswith("quarkus-") and grp in ("", "io.quarkus"):
         signals.quarkus_seen = True
-        if art in QUARKUS_PLATFORM_ARTIFACTS and minor:
+        if minor and art != "quarkus-security" and (grp == "io.quarkus" or art in QUARKUS_PLATFORM_ARTIFACTS):
             signals.quarkus_versions.append(minor)
     elif art.startswith("camel-spring-boot") or grp == "org.apache.camel.springboot":
         signals.strong.append(ProductStream("camel_spring_boot" if major == 3 else "apache_camel_spring_boot", minor))
@@ -694,6 +766,9 @@ def _classify_artifact(group: Optional[str], artifact_id: str, upstream: str, fa
             signals.strong.append(ProductStream("build_keycloak", minor))
         elif major >= 0:
             signals.strong.append(ProductStream("red_hat_single_sign_on", "7"))
+    elif grp == "org.jboss.eap":
+        eap_ver = minor if major in (7, 8) else ""
+        signals.strong.extend(ProductStream(p, eap_ver) for p in EAP_PRODUCTS)
     elif family.startswith("eap"):
         signals.strong.extend(ProductStream(p) for p in EAP_PRODUCTS)
     elif art.startswith(EAP_SHARED_PREFIXES):
@@ -718,10 +793,10 @@ def _signals_to_cpes(signals: _ProductSignals) -> tuple[str, ...]:
         streams.append(ProductStream("quarkus"))
     if not signals.quarkus_seen:
         streams.extend(signals.weak)
-    versioned = {s.product for s in streams if s.version}
+    versioned = {s.canonical_product for s in streams if s.version}
     out: list[str] = []
     for stream in streams:
-        if not stream.version and stream.product in versioned:
+        if not stream.version and stream.canonical_product in versioned:
             continue
         if stream.cpe not in out:
             out.append(stream.cpe)
@@ -758,6 +833,23 @@ def _sbom_file_path_identity(
     return None
 
 
+def _finding_paths(details: dict[str, Any]) -> list[str]:
+    for key in ("component_path", "component_path(s)", "component_paths"):
+        raw = details.get(key)
+        if not raw:
+            continue
+        items = raw if isinstance(raw, list) else [raw]
+        out: list[str] = []
+        for item in items:
+            if isinstance(item, dict) and item.get("path"):
+                out.append(str(item["path"]))
+            elif isinstance(item, str) and item:
+                out.append(item)
+        if out:
+            return out
+    return []
+
+
 def detect_app_redhat_products(
     findings: Iterable[dict[str, Any]],
     sbom_cyclonedx: Optional[dict[str, Any]] = None,
@@ -785,10 +877,12 @@ def detect_app_redhat_products(
 
     for finding in findings:
         details = finding.get("finding_details") or {}
+        if not isinstance(details, dict):
+            continue
         fname = str(details.get("component_filename") or "")
         if looks_like_quarkus_artifact(fname):
             has_quarkus = True
-        parsed = parse_maven_artifact(fname)
+        parsed = parse_maven_artifact(fname, component_paths=_finding_paths(details))
         if parsed is None or not parsed.is_redhat_build:
             continue
         has_rh_artifacts = True

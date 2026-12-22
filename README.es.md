@@ -52,8 +52,11 @@ python script.py --mode comment --from-plan rh_audit_plan.json --max-mutations 3
 # 3. Proponer mitigaciones FP sobre el plan revisado
 python script.py --mode propose --mitigation-action FP --from-plan rh_audit_plan.json --output rh_propose.csv
 
-# 4. Aprobar las propuestas de la herramienta (Mitigation Approver)
-python script.py --mode approve --from-plan rh_audit_plan.json --output rh_approve.csv
+# 4. Previsualizar aprobaciones en solo lectura antes de aprobar (Mitigation Approver)
+python script.py --mode approve --dry-run --output rh_approve_preview.csv
+
+# 5. Aprobar las propuestas de la herramienta sobre el plan revisado
+python script.py --mode approve --from-plan rh_approve_preview_plan.json --output rh_approve.csv
 ```
 
 `apps.txt` tiene un nombre o GUID de aplicación por línea (se permiten comentarios `#`; UTF-8 o UTF-16 con BOM). Todos los modos funcionan también en vivo sin `--from-plan`, incluido `propose-and-approve` (FP y luego APPROVE).
@@ -76,8 +79,8 @@ flowchart LR
    - `GET /srcclr/v3/applications/{guid}/sca_annotations`: propuestas, aprobaciones y rechazos existentes. Si falla, la app no recibe escrituras (`ANNOTATIONS_FETCH_FAILED`), con o sin `--force`.
    - `GET /srcclr/sbom/v1/targets/{guid}/cyclonedx?type=application`: streams de producto Red Hat (salvo con `--no-sbom`).
    - `GET /appsec/v2/applications/{guid}/findings?scan_type=SCA&sca_scan_mode=UPLOAD` (y sandboxes con `--include-sandbox`).
-3. **Análisis de JARs:** separa el sufijo Red Hat desde el final de la versión (`.redhat-N`, `-redhat-N`, `.SP1-redhat-N`, `.fuse-X-redhat-N`, `.jbossorg-N`, `.eap-X`). El groupId sale de la ruta del componente, de `maven_group_overrides`, del documento VEX o de OSV.
-4. **Evidencia:** ver [Clasificaciones](#clasificaciones). Los documentos VEX se guardan en caché y se revalidan en cada ejecución con ETag/Last-Modified; un 404 se recuerda 6 horas. Los errores nunca se guardan en caché. Cada host de Red Hat / OSV recibe como máximo 5 peticiones/s, se respeta `Retry-After` (hasta 60 s; un valor mayor pausa ese host) y tras 5 fallos seguidos el host se pausa 60 s (se duplica, máximo 600 s) y luego se reintenta.
+3. **Análisis de JARs:** separa el sufijo Red Hat desde el final de la versión (`.redhat-N`, `-redhat-N`, `.SP1-redhat-N`, `.fuse-X-redhat-N`, `.jbossorg-N`, `.eap-X`) y conserva cualquier classifier Maven posterior (como `-linux-x86_64`, `-osx-aarch64`, `-jdk17` o `-uber`). El groupId sale de la ruta del componente, de `maven_group_overrides`, del documento VEX o de OSV.
+4. **Evidencia:** ver [Clasificaciones](#clasificaciones). Los documentos VEX se guardan en caché como índices Maven compactos y se revalidan en cada ejecución con ETag/Last-Modified; un 404 se recuerda 6 horas. Los errores nunca se guardan en caché. Cada host de Red Hat / OSV recibe como máximo 5 peticiones/s, se respeta `Retry-After` (hasta 60 s; un valor mayor pausa ese host) y tras 5 fallos seguidos el host se pausa 60 s (se duplica, máximo 600 s) y luego se reintenta.
 5. **Escrituras:** `POST /srcclr/v3/applications/{guid}/sca_annotations`, deduplicado por `(app, componente, CVE)`. Un POST no se reintenta tras un 5xx o un timeout (el reintento podría duplicar la escritura); solo se reintenta ante 429 y errores de conexión. Las escrituras nunca siguen redirecciones. Si falla la lectura del SBOM (5xx, HTML, forma inesperada), la app no recibe escrituras (`SBOM_FETCH_FAILED`).
 6. **Salidas:** el CSV, el plan y el CSV de reconciliación se escriben de forma atómica, también tras fallos, Ctrl-C y SIGTERM, y también cuando la ejecución se detiene antes de procesar apps (credenciales, conectividad, lista de aplicaciones): el CSV de reconciliación tiene entonces una fila `FAILED` / `INTERRUPTED`.
 
@@ -98,14 +101,14 @@ flowchart LR
 | `EVALUATION_ERROR` | No | Error inesperado en este hallazgo. Siempre se reporta; la ejecución termina con `1`. |
 | `NOT_MATCHED` | No | Sin evidencia utilizable. Los JARs que no son de Red Hat siempre terminan aquí salvo que aplique una regla: la versión de Veracode, basada en hash, prevalece sobre un nombre de archivo. |
 
-**Fuentes de evidencia:** el feed VEX GA de Red Hat `security.access.redhat.com/data/csaf/v2/vex-feed/{año}/cve-YYYY-NNNN.json`. Si el feed no da coincidencia, se leen los documentos obsoletos de `/vex/` para las entradas `fixed`; sus manifiestos de producto nunca se usan. `--no-legacy-vex` lo desactiva. En OSV, los alias GHSA del registro del CVE dan el paquete Maven y `POST /v1/query` compara las versiones.
+**Fuentes de evidencia:** el feed VEX GA de Red Hat `security.access.redhat.com/data/csaf/v2/vex-feed/{año}/cve-YYYY-NNNN.json`. Si el feed no da coincidencia, se leen los documentos obsoletos de `/vex/` para las entradas `fixed` y `known_affected` / `under_investigation`; sus manifiestos `known_not_affected` nunca se usan. `--no-legacy-vex` lo desactiva. En OSV, los alias GHSA del registro del CVE dan el paquete Maven y `POST /v1/querybatch` (con respaldo en `/v1/query`) compara las versiones.
 
 **Cambios en el feed de Red Hat (desde el 2026-12-15):** Red Hat está quitando los productos de middleware (EAP, Quarkus, Camel, Fuse, AMQ, Data Grid, RH-SSO/RHBK y otros) de `/vex-feed/`; los documentos que solo tenían middleware se borran. Los documentos legacy de `/vex/` todavía los tienen. Por eso la herramienta:
 - nunca mitiga un build posterior con datos que solo están en legacy (`RH_FIXED_OTHER_BUILD`);
 - reporta las declaraciones legacy `known_affected` / `under_investigation` como `CONFLICT_AFFECTED_IN_VEX`;
 - busca el groupId para OSV en el documento legacy, luego en los advisories OSV del CVE y luego en `maven_group_overrides` y en el archivo incluido `rh_maven_sca/data/redhat_group_map.json` (artifactIds con un único groupId en los datos legacy de Red Hat; tus overrides ganan). Un grupo equivocado no da coincidencia en OSV, nunca una mitigación.
 
-**Reglas de coincidencia:** el artifactId debe ser igual, el groupId debe ser igual cuando ambos se conocen, el `type` del purl debe ser `jar` (o no estar) y los classifiers deben coincidir. Los productos se comparan por nombre exacto y versión menor: `quarkus:3.20` no es `quarkus:3.15`, y `apache_camel` no es `apache_camel_quarkus`.
+**Reglas de coincidencia:** el artifactId debe ser igual, el groupId debe ser igual cuando ambos se conocen, el `type` del purl debe ser `jar` (o no estar) y los classifiers deben coincidir. Los productos se comparan por nombre canónico de Red Hat (`camel_quarkus` y `apache_camel_quarkus` se agrupan, igual que `camel_spring_boot` y `apache_camel_spring_boot`) y versión menor (`quarkus:3.20` no es `quarkus:3.15`, mientras que una app `quarkus:3.20` también satisface una entrada VEX de versión mayor `quarkus:3`; `apache_camel` no es `apache_camel_quarkus`). En `--rules`, los campos opcionales `group_id` y `cpe` restringen una regla al artefacto y al stream detectado o fijado.
 
 -----
 
@@ -154,6 +157,7 @@ veracode_api_key_secret = YOUR_API_KEY_SECRET
 | Flag | Por defecto | Efecto |
 |---|---|---|
 | `--mode MODE` | `dry-run` | `dry-run`, `comment`, `propose`, `approve`, `propose-and-approve`. |
+| `--dry-run` | off | Previsualiza cualquier `--mode` (`WOULD_COMMENT`, `WOULD_FP`, `WOULD_APPROVE`, `WOULD_FP+APPROVE`) sin escribir en Veracode. |
 | `--from-plan FILE` | - | Ejecuta `--mode` sobre un `*_plan.json` revisado (ver [Reglas de escritura](#reglas-de-escritura)). |
 | `--mitigation-action ACTION` | `FP` | `FP`, `BYENV`, `BYDESIGN`, `ACCEPTRISK`. |
 | `--max-mutations N` | - | Límite de peticiones POST por ejecución. |
@@ -209,7 +213,7 @@ Las rutas de salida, plan, reconciliación y `--from-plan` deben ser todas disti
 
 | Archivo | Contenido |
 |---|---|
-| `<output>.csv` | Una fila por hallazgo: versiones, clasificación, confianza, evidencia VEX/RHSA/OSV, estado de la anotación existente, acción planificada, motivo de omisión, estado de ejecución y comentario. |
+| `<output>.csv` | Una fila por hallazgo: versiones, clasificación, confianza, fuente de evidencia, resumen legible de la decisión, evidencia VEX/RHSA/OSV, estado de la anotación existente, acción planificada, motivo de omisión, estado de ejecución y comentario. |
 | `<output>_plan.json` | Plan para `--from-plan`, con el `status` de la ejecución, la acción de mitigación y los filtros. |
 | `<output>_reconciliation.csv` | Por app/contexto: hallazgos esperados vs. obtenidos, productos detectados y estado `OK`, `NO_SCAN`, `MISMATCH`, `DEGRADED` (evidencia no disponible), `FAILED` o `NOT_PROCESSED`. |
 | `<cache_dir>/commented_ledger.json` | Hallazgos ya comentados por `--mode comment`. Se bloquea mientras se actualiza, así que varias ejecuciones pueden compartir el directorio de caché. Un ledger corrupto termina con `2` en modo comment. |
