@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from . import __version__
 from .evidence import EvidenceDecision, EvidenceResolver
 from .parser import (
     ParsedArtifact,
@@ -67,6 +68,7 @@ REASON_LABELS = {
     "mitigateasinternaluse": "INTERNAL",
     "internaluse": "INTERNAL",
 }
+ANNOTATION_STATUS_RANK = {"PROPOSED": 1, "ACCEPTED": 2, "APPROVED": 2, "REJECTED": 3}
 PLAN_BOOL_FILTERS = (
     "include_sandbox",
     "include_closed",
@@ -105,6 +107,8 @@ REPORT_FIELDNAMES: list[str] = [
     "Classification",
     "Confidence",
     "Matched",
+    "Evidence Source",
+    "Decision Summary",
     "VEX Status",
     "VEX Justification",
     "VEX CPE",
@@ -153,6 +157,7 @@ class OutputPathError(ValueError):
 @dataclass
 class RunConfig:
     mode: str = "dry-run"
+    dry_run: bool = False
     mitigation_action: str = "FP"
     include_sandbox: bool = False
     include_closed: bool = False
@@ -171,6 +176,10 @@ class RunConfig:
     excel_bom: bool = False
     raw_cells: bool = False
     ledger_path: Optional[Path] = None
+
+    @property
+    def is_dry_run(self) -> bool:
+        return self.mode == "dry-run" or self.dry_run
 
 
 @dataclass
@@ -221,6 +230,8 @@ class EvaluatedFindingRow:
     execution_status: str
     execution_detail: str
     comment_text: str
+    evidence_source: str = ""
+    reason_summary: str = ""
 
 
 @dataclass
@@ -592,6 +603,9 @@ def build_annotation_index(
             existing = index.get((comp_id, cve_name))
             if existing is not None:
                 has_marker = has_marker or existing.has_auto_comment
+                if ANNOTATION_STATUS_RANK.get(existing.status, 0) > ANNOTATION_STATUS_RANK.get(status, 0):
+                    existing.has_auto_comment = has_marker
+                    continue
             index[(comp_id, cve_name)] = ExistingAnnotationState(
                 status=status,
                 reason=reason,
@@ -677,6 +691,22 @@ def current_annotation_state(existing: ExistingAnnotationState, finding_resoluti
     return ""
 
 
+def proposal_blocker(existing: ExistingAnnotationState, mitigation_action: str) -> str:
+    if existing.status.upper() != "PROPOSED" or not existing.own_proposal:
+        return "PROPOSED_BY_OTHER"
+    if existing.proposal_reason != mitigation_action.upper():
+        return "PROPOSED_REASON_MISMATCH"
+    if _reason_code(existing.reason) not in ("", mitigation_action.upper()):
+        return "PROPOSED_REASON_MISMATCH"
+    return ""
+
+
+def _preview_prefix(action: str, dry_run: bool) -> str:
+    if not dry_run or action == "NONE" or action.startswith("WOULD_"):
+        return action
+    return f"WOULD_{action}"
+
+
 def plan_action_for_finding(
     mode: str,
     mitigation_action: str,
@@ -687,6 +717,7 @@ def plan_action_for_finding(
     quarkus_app_detected: bool,
     require_quarkus_app: bool,
     commented_in_ledger: bool = False,
+    dry_run: bool = False,
 ) -> tuple[str, str]:
     if not decision.matched:
         return "NONE", decision.classification
@@ -698,36 +729,32 @@ def plan_action_for_finding(
     if state == "REJECTED":
         return "NONE", "REJECTED_BY_APPROVER"
 
+    preview = dry_run or mode == "dry-run"
     if mode in ("dry-run", "propose"):
         if state == "ACCEPTED" and not force:
             return "NONE", "ALREADY_ACCEPTED"
         if state == "PROPOSED" and not force:
             return "NONE", "ALREADY_PROPOSED"
-        if mode == "dry-run":
-            return f"WOULD_{mitigation_action}", ""
-        return mitigation_action, ""
+        return _preview_prefix(mitigation_action, preview), ""
 
     if mode == "comment":
         if state == "ACCEPTED" and not force:
             return "NONE", "ALREADY_ACCEPTED"
         if (existing.has_auto_comment or commented_in_ledger) and not force:
             return "NONE", "ALREADY_COMMENTED"
-        return "COMMENT", ""
+        return _preview_prefix("COMMENT", preview), ""
 
     if mode in ("approve", "propose-and-approve"):
         if state == "ACCEPTED":
             return "NONE", "ALREADY_ACCEPTED"
         if state == "PROPOSED":
-            if existing.status.upper() != "PROPOSED" or not existing.own_proposal:
-                return "NONE", "PROPOSED_BY_OTHER"
-            if existing.proposal_reason != mitigation_action.upper():
-                return "NONE", "PROPOSED_REASON_MISMATCH"
-            if _reason_code(existing.reason) not in ("", mitigation_action.upper()):
-                return "NONE", "PROPOSED_REASON_MISMATCH"
-            return "APPROVE", ""
+            blocker = proposal_blocker(existing, mitigation_action)
+            if blocker:
+                return "NONE", blocker
+            return _preview_prefix("APPROVE", preview), ""
         if mode == "approve":
             return "NONE", "NOT_PROPOSED"
-        return f"{mitigation_action}+APPROVE", ""
+        return _preview_prefix(f"{mitigation_action}+APPROVE", preview), ""
 
     return "NONE", f"UNSUPPORTED_MODE_{mode}"
 
@@ -989,7 +1016,9 @@ def write_outputs(
         p, RECON_FIELDNAMES, (recon_to_csv_dict(r) for r in recon), config.excel_bom, config.raw_cells), written)
     plan_payload = {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "tool_version": __version__,
         "mode": config.mode,
+        "dry_run": config.is_dry_run,
         "mitigation_action": config.mitigation_action,
         "filters": plan_filters(config),
         "status": summary.status,
@@ -1030,6 +1059,8 @@ def row_to_csv_dict(row: EvaluatedFindingRow) -> dict[str, Any]:
         "Classification": row.classification,
         "Confidence": row.confidence,
         "Matched": "YES" if row.matched else "NO",
+        "Evidence Source": row.evidence_source,
+        "Decision Summary": row.reason_summary,
         "VEX Status": row.vex_status,
         "VEX Justification": row.vex_justification,
         "VEX CPE": row.vex_cpe,
@@ -1094,7 +1125,9 @@ def row_to_plan_action(row: EvaluatedFindingRow) -> dict[str, Any]:
         "execution_status": row.execution_status,
         "execution_detail": row.execution_detail,
         "comment": row.comment_text,
+        "reason": row.reason_summary,
         "evidence": {
+            "source": row.evidence_source,
             "vex_status": row.vex_status,
             "vex_justification": row.vex_justification,
             "vex_cpe": row.vex_cpe,
@@ -1157,6 +1190,8 @@ def _row_from_plan_item(item: dict[str, Any], skip_reason: str, execution_status
         execution_status=execution_status,
         execution_detail=detail,
         comment_text="",
+        evidence_source=_text(ev, "source"),
+        reason_summary=_text(item, "reason"),
     )
 
 
@@ -1178,6 +1213,7 @@ class RedHatMavenScaTriager:
         self.last_summary: Optional[RunSummary] = None
         self.written_paths: dict[str, Path] = {}
         self._post_attempts = 0
+        self._plan_target_keys: Optional[frozenset[tuple[str, str, str]]] = None
 
     def _check_stop(self) -> None:
         if self.stop_event.is_set():
@@ -1297,7 +1333,7 @@ class RedHatMavenScaTriager:
     ) -> tuple[str, str]:
         if decision.matched and app_ctx.sbom_failed:
             return "NONE", "SBOM_FETCH_FAILED"
-        if decision.matched and app_ctx.annotations_failed and self.config.mode != "dry-run":
+        if decision.matched and app_ctx.annotations_failed:
             return "NONE", "ANNOTATIONS_FETCH_FAILED"
         if decision.matched and ctx_name != "POLICY" and key not in app_ctx.policy_keys:
             return "NONE", "SANDBOX_ONLY"
@@ -1311,6 +1347,7 @@ class RedHatMavenScaTriager:
             quarkus_app_detected=app_ctx.quarkus_detected,
             require_quarkus_app=self.config.require_quarkus_app,
             commented_in_ledger=self.ledger.has_commented(app_ctx.app_guid, key[0], key[1]),
+            dry_run=self.config.is_dry_run,
         )
 
     def _scoped_finding(
@@ -1327,6 +1364,10 @@ class RedHatMavenScaTriager:
         cve_name = str((details.get("cve") or {}).get("name") or "").strip().upper()
         if not cve_name.startswith("CVE-") or (self.config.cve_filter and cve_name not in self.config.cve_filter):
             return None
+        if self._plan_target_keys is not None:
+            comp_id = str(details.get("component_id") or "").strip()
+            if (app_ctx.app_guid.lower(), comp_id, cve_name) not in self._plan_target_keys:
+                return None
         paths = _extract_component_paths(details)
         overrides = self.evidence.rules.maven_group_overrides
         parsed = parse_maven_artifact(
@@ -1414,9 +1455,11 @@ class RedHatMavenScaTriager:
             existing_annotation_reason=existing.reason,
             planned_action=planned_action,
             skip_reason=skip_reason,
-            execution_status="DRY_RUN" if self.config.mode == "dry-run" else "PENDING",
+            execution_status="DRY_RUN" if self.config.is_dry_run else "PENDING",
             execution_detail=decision.reason_summary if always_reported else "",
             comment_text=comment_text,
+            evidence_source=decision.evidence_source,
+            reason_summary=decision.reason_summary,
         )
 
     @staticmethod
@@ -1480,7 +1523,11 @@ class RedHatMavenScaTriager:
             detected_cpes=tuple(detected_cpes),
             quarkus_detected=quarkus_detected,
             evaluate_bundled=(not self.config.redhat_jars_only)
-            and (has_rh_artifacts or bool(self.evidence.rules.cpe_prefixes)),
+            and (
+                has_rh_artifacts
+                or bool(self.evidence.rules.cpe_prefixes)
+                or bool(self.evidence.rules.cve_overrides)
+            ),
             annotations=annotations,
             annotations_failed=annotations_failed,
             policy_keys={_finding_key(f) for ctx, items, _, _ in context_findings if ctx == "POLICY" for f in items},
@@ -1553,7 +1600,7 @@ class RedHatMavenScaTriager:
                 resp = self.veracode.create_sca_annotations(
                     app_guid=row.app_guid,
                     action=step_action,
-                    comment=row.comment_text,
+                    comment=self._step_comment(row, step_action, attempts),
                     targets=target,
                 )
                 results.append(_post_result_detail(step_action, resp))
@@ -1580,8 +1627,20 @@ class RedHatMavenScaTriager:
         row.execution_detail = "; ".join(results)
         return attempts, True
 
+    def _step_comment(self, row: EvaluatedFindingRow, step_action: str, attempt: int) -> str:
+        if step_action == "APPROVE" and attempt > 1:
+            parts = [COMMENT_MARKER]
+            if self.config.comment_prefix.strip():
+                parts.append(self.config.comment_prefix.strip())
+            parts.append(
+                f"Approved {self.config.mitigation_action} mitigation; evidence is in the proposal comment. "
+                f"Category={row.classification}. CVE={row.cve_name}."
+            )
+            return " ".join(parts)
+        return row.comment_text
+
     def _apply_mutations(self, rows: list[EvaluatedFindingRow]) -> None:
-        if self.config.mode == "dry-run":
+        if self.config.is_dry_run:
             for row in rows:
                 row.execution_status = "DRY_RUN" if row.planned_action != "NONE" else "SKIPPED"
                 if row.planned_action == "NONE":
@@ -1713,14 +1772,17 @@ class RedHatMavenScaTriager:
             summary = self._finish(state, len(applications), paths)
         return summary, state.rows, state.recon
 
-    def _config_from_plan(self, plan: dict[str, Any]) -> RunConfig:
+    def _config_from_plan(self, plan: dict[str, Any], items: list[dict[str, Any]]) -> RunConfig:
         raw_filters = plan.get("filters")
         filters: dict[str, Any] = raw_filters if isinstance(raw_filters, dict) else {}
         changes: dict[str, Any] = {name: filters[name] for name in PLAN_BOOL_FILTERS if name in filters}
         if "severity_gte" in filters:
             changes["severity_gte"] = filters["severity_gte"]
-        if "cve_filter" in filters:
-            changes["cve_filter"] = frozenset(str(c).strip().upper() for c in filters["cve_filter"])
+        executable = [i for i in items if _plan_item_executable(i)]
+        changes["cve_filter"] = frozenset(_text(i, "cve_name").strip().upper() for i in executable)
+        changes["include_sandbox"] = bool(filters.get("include_sandbox")) and any(
+            _text(i, "context", "POLICY").startswith("SANDBOX:") for i in executable
+        )
         action = str(plan.get("mitigation_action") or "").strip().upper() or self.config.mitigation_action
         return dataclasses.replace(self.config, mitigation_action=action, include_non_matched=True, **changes)
 
@@ -1820,7 +1882,12 @@ class RedHatMavenScaTriager:
         applications = list(apps.values())
         state = _RunState(rows=initial_rows, pending_apps={_app_identity(a)[0]: a for a in applications})
         saved_config = self.config
-        self.config = self._config_from_plan(plan)
+        self.config = self._config_from_plan(plan, items)
+        self._plan_target_keys = frozenset(
+            (_text(i, "app_guid").strip().lower(), _text(i, "component_id").strip(), _text(i, "cve_name").strip().upper())
+            for i in items
+            if _plan_item_executable(i)
+        )
         try:
             live_rows: list[EvaluatedFindingRow] = []
             self._fetch_all(applications, state, live_rows)
@@ -1831,6 +1898,7 @@ class RedHatMavenScaTriager:
             self._mark_stop(state, exc)
             raise
         finally:
+            self._plan_target_keys = None
             try:
                 summary = self._finish(state, len(applications), paths)
             finally:

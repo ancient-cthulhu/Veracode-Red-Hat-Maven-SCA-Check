@@ -22,6 +22,7 @@ from veracode_api_signing.exceptions import VeracodeAPISigningException, Veracod
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 from veracode_api_signing.regions import get_region_for_api_credential
 
+from . import __version__
 from .textfile import JSON_HOOKS, read_text
 
 REGION_API_BASES: dict[str, str] = {
@@ -35,8 +36,10 @@ REGION_NAME_BASES: dict[str, str] = {
     "global": REGION_API_BASES["g"],
 }
 PRINCIPAL_PATH = "/api/authn/v2/principal"
+SELF_USER_PATH = "/api/authn/v2/users/self"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-USER_AGENT = "Veracode-RedHat-Maven-SCA/1.0"
+USER_AGENT = f"Veracode-RedHat-Maven-SCA/{__version__}"
+BULK_APP_LOOKUP_THRESHOLD = 5
 RE_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
 
 SCA_INVALID_PARAMS = frozenset({
@@ -484,7 +487,9 @@ class VeracodeClient:
         raise VeracodeApiError(f"Request failed on {method} {path}: {last_error}")
 
     def get_principal(self) -> dict[str, Any]:
-        payload = self._request("GET", PRINCIPAL_PATH)
+        payload = self._request("GET", PRINCIPAL_PATH, allow_404=True)
+        if payload is None:
+            payload = self._request("GET", SELF_USER_PATH)
         return payload or {}
 
     def healthcheck(self) -> bool:
@@ -577,23 +582,29 @@ class VeracodeClient:
         if app_names:
             found: dict[str, dict[str, Any]] = {}
             wanted = {name.strip().lower(): name.strip() for name in app_names if name.strip()}
-            for original_name in wanted.values():
-                matched = False
-                for query_name in _name_queries(original_name):
-                    if matched:
-                        break
-                    apps = self._get_all(
-                        "/appsec/v1/applications",
-                        "applications",
-                        params={"name": query_name},
-                        page_size=page_size,
-                    )
-                    for app in apps:
-                        profile_name = ((app.get("profile") or {}).get("name") or "").strip()
-                        if profile_name.lower() in wanted:
-                            found[app["guid"]] = app
-                        if profile_name.lower() == original_name.lower():
-                            matched = True
+            if len(wanted) > BULK_APP_LOOKUP_THRESHOLD:
+                for app in self._get_all("/appsec/v1/applications", "applications", page_size=page_size):
+                    profile_name = ((app.get("profile") or {}).get("name") or "").strip()
+                    if profile_name.lower() in wanted:
+                        found[app["guid"]] = app
+            else:
+                for original_name in wanted.values():
+                    matched_for_name = False
+                    for query_name in _name_queries(original_name):
+                        apps = self._get_all(
+                            "/appsec/v1/applications",
+                            "applications",
+                            params={"name": query_name},
+                            page_size=page_size,
+                        )
+                        for app in apps:
+                            profile_name = ((app.get("profile") or {}).get("name") or "").strip()
+                            if profile_name.lower() in wanted:
+                                found[app["guid"]] = app
+                            if profile_name.lower() == original_name.lower():
+                                matched_for_name = True
+                        if matched_for_name:
+                            break
             result = list(found.values())
         else:
             result = self._get_all(

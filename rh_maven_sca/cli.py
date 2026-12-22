@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from . import __version__
 from .engine import (
     RE_UUID,
     LedgerError,
@@ -161,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
             "against the Red Hat CSAF VEX feed and OSV.dev."
         ),
     )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     scope = p.add_argument_group("Scope and Filtering")
     app_grp = scope.add_mutually_exclusive_group()
@@ -251,6 +253,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_MODES,
         default="dry-run",
         help="Execution mode (default: dry-run).",
+    )
+    actions.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview any --mode (comment, propose, approve, propose-and-approve) without writing to Veracode.",
     )
     actions.add_argument(
         "--from-plan",
@@ -515,6 +523,7 @@ def _cve_filter(value: Optional[str]) -> frozenset[str]:
 def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
     return RunConfig(
         mode=args.mode,
+        dry_run=args.dry_run,
         mitigation_action=args.mitigation_action,
         include_sandbox=args.include_sandbox,
         include_closed=args.include_closed,
@@ -693,16 +702,21 @@ def select_applications(
 
 def _print_header(args: argparse.Namespace, prepared: Prepared, base_url: str, app_count: Optional[int]) -> None:
     config = prepared.config
+    mode_label = f"{config.mode} (dry-run preview)" if (config.dry_run and config.mode != "dry-run") else config.mode
     print(f"Veracode API Base : {base_url}")
     if prepared.from_plan is not None:
-        print(f"Mode              : {config.mode} (from reviewed plan: {prepared.from_plan})")
+        print(f"Mode              : {mode_label} (from reviewed plan: {prepared.from_plan})")
     else:
-        print(f"Mode              : {config.mode} (mitigation action: {config.mitigation_action})")
+        print(f"Mode              : {mode_label} (mitigation action: {config.mitigation_action})")
         print(f"Applications      : {app_count}")
         cpes = prepared.rules.cpe_prefixes
         print(f"Red Hat CPEs      : {', '.join(cpes) if cpes else 'AUTO (SBOM + per-app detection + exact Red Hat PURLs)'}")
         print(f"SBOM Detection    : {'enabled' if config.use_sbom else 'disabled (--no-sbom)'}")
-        bundled = "disabled (--redhat-jars-only)" if config.redhat_jars_only else "enabled on Red Hat apps (exact VEX matches only)"
+        bundled = (
+            "disabled (--redhat-jars-only)"
+            if config.redhat_jars_only
+            else "report-only unless matched by --rules (VEX/OSV apply to Red Hat builds only)"
+        )
         print(f"Bundled JARs      : {bundled}")
         print(f"Offline Evidence  : {args.offline}")
 

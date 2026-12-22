@@ -52,8 +52,11 @@ python script.py --mode comment --from-plan rh_audit_plan.json --max-mutations 3
 # 3. Propose FP mitigations on the reviewed plan
 python script.py --mode propose --mitigation-action FP --from-plan rh_audit_plan.json --output rh_propose.csv
 
-# 4. Approve the tool's own proposals (Mitigation Approver)
-python script.py --mode approve --from-plan rh_audit_plan.json --output rh_approve.csv
+# 4. Preview approvals read-only before approving (Mitigation Approver)
+python script.py --mode approve --dry-run --output rh_approve_preview.csv
+
+# 5. Approve the tool's own proposals from the reviewed plan
+python script.py --mode approve --from-plan rh_approve_preview_plan.json --output rh_approve.csv
 ```
 
 `apps.txt` has one application name or GUID per line (`#` comments allowed; UTF-8 or UTF-16 with BOM). All modes also run live without `--from-plan`, including `propose-and-approve` (FP, then APPROVE).
@@ -76,8 +79,8 @@ flowchart LR
    - `GET /srcclr/v3/applications/{guid}/sca_annotations`: existing proposals, approvals and rejections. If this fails, the app gets no writes (`ANNOTATIONS_FETCH_FAILED`), with or without `--force`.
    - `GET /srcclr/sbom/v1/targets/{guid}/cyclonedx?type=application`: Red Hat product streams (unless `--no-sbom`).
    - `GET /appsec/v2/applications/{guid}/findings?scan_type=SCA&sca_scan_mode=UPLOAD` (plus sandboxes with `--include-sandbox`).
-3. **JAR parsing:** splits the Red Hat suffix from the end of the version (`.redhat-N`, `-redhat-N`, `.SP1-redhat-N`, `.fuse-X-redhat-N`, `.jbossorg-N`, `.eap-X`). The groupId comes from the component path, `maven_group_overrides`, the VEX document or OSV.
-4. **Evidence:** see [Classifications](#classifications). VEX documents are cached and revalidated each run with ETag/Last-Modified; a 404 is remembered for 6 hours. Errors are never cached. Each Red Hat / OSV host gets at most 5 requests/s, `Retry-After` is honoured (up to 60 s; longer pauses that host), and after 5 failures in a row a host is paused for 60 s (doubling, max 600 s) and then retried.
+3. **JAR parsing:** splits the Red Hat suffix from the end of the version (`.redhat-N`, `-redhat-N`, `.SP1-redhat-N`, `.fuse-X-redhat-N`, `.jbossorg-N`, `.eap-X`) and preserves any trailing Maven classifier (such as `-linux-x86_64`, `-osx-aarch64`, `-jdk17` or `-uber`). The groupId comes from the component path, `maven_group_overrides`, the VEX document or OSV.
+4. **Evidence:** see [Classifications](#classifications). VEX documents are cached as compact Maven indexes and revalidated each run with ETag/Last-Modified; a 404 is remembered for 6 hours. Errors are never cached. Each Red Hat / OSV host gets at most 5 requests/s, `Retry-After` is honoured (up to 60 s; longer pauses that host), and after 5 failures in a row a host is paused for 60 s (doubling, max 600 s) and then retried.
 5. **Writes:** `POST /srcclr/v3/applications/{guid}/sca_annotations`, deduplicated per `(app, component, CVE)`. POSTs are not retried after a 5xx or timeout (a retry could duplicate the write); they are retried only on 429 and connection errors. Writes never follow redirects. If the SBOM read fails (5xx, HTML, bad shape), the app gets no writes (`SBOM_FETCH_FAILED`).
 6. **Outputs:** CSV, plan and reconciliation CSV are written atomically, also after failures, Ctrl-C and SIGTERM, and also when the run stops before any app (credentials, connectivity, application list): the reconciliation CSV then has one `FAILED` / `INTERRUPTED` row.
 
@@ -98,14 +101,14 @@ flowchart LR
 | `EVALUATION_ERROR` | No | Unexpected error for this finding. Always reported; the run exits `1`. |
 | `NOT_MATCHED` | No | No usable evidence. Non-Red Hat JARs always end here unless a rule matches: Veracode's hash-based version beats a file name. |
 
-**Evidence sources:** the GA Red Hat VEX feed `security.access.redhat.com/data/csaf/v2/vex-feed/{year}/cve-YYYY-NNNN.json`. When the feed has no match, the deprecated `/vex/` documents are read for `fixed` entries; their product manifests are never used. `--no-legacy-vex` turns this off. For OSV, the CVE record's GHSA aliases give the Maven package, and `POST /v1/query` compares versions.
+**Evidence sources:** the GA Red Hat VEX feed `security.access.redhat.com/data/csaf/v2/vex-feed/{year}/cve-YYYY-NNNN.json`. When the feed has no match, the deprecated `/vex/` documents are read for `fixed` and `known_affected` / `under_investigation` entries; their `known_not_affected` product manifests are never used. `--no-legacy-vex` turns this off. For OSV, the CVE record's GHSA aliases give the Maven package, and `POST /v1/querybatch` (with `/v1/query` fallback) compares versions.
 
 **Red Hat feed changes (since 2026-12-15):** Red Hat is removing middleware products (EAP, Quarkus, Camel, Fuse, AMQ, Data Grid, RH-SSO/RHBK and others) from `/vex-feed/`; middleware-only documents are deleted. The legacy `/vex/` documents still have them. So the tool:
 - never mitigates a later build from legacy-only data (`RH_FIXED_OTHER_BUILD`);
 - reports legacy `known_affected` / `under_investigation` statements as `CONFLICT_AFFECTED_IN_VEX`;
 - finds the groupId for OSV from the legacy document, then the CVE's OSV advisories, then `maven_group_overrides` and the shipped `rh_maven_sca/data/redhat_group_map.json` (artifactIds with exactly one groupId in Red Hat's legacy data; your overrides win). A wrong group gives no OSV match, never a mitigation.
 
-**Matching rules:** artifactId must be equal, groupId must be equal when both are known, purl `type` must be `jar` (or absent), and classifiers must match. Products are compared by exact name and minor version: `quarkus:3.20` is not `quarkus:3.15`, and `apache_camel` is not `apache_camel_quarkus`.
+**Matching rules:** artifactId must be equal, groupId must be equal when both are known, purl `type` must be `jar` (or absent), and classifiers must match. Products are compared by canonical Red Hat product name (`camel_quarkus` and `apache_camel_quarkus` map together, as do `camel_spring_boot` and `apache_camel_spring_boot`) and minor version (`quarkus:3.20` is not `quarkus:3.15`, while a `quarkus:3.20` app also satisfies a major-wide `quarkus:3` VEX entry; `apache_camel` is not `apache_camel_quarkus`). In `--rules`, optional `group_id` and `cpe` fields restrict an override to matching artifacts and detected/pinned product streams.
 
 -----
 
@@ -154,6 +157,7 @@ veracode_api_key_secret = YOUR_API_KEY_SECRET
 | Flag | Default | Effect |
 |---|---|---|
 | `--mode MODE` | `dry-run` | `dry-run`, `comment`, `propose`, `approve`, `propose-and-approve`. |
+| `--dry-run` | off | Preview any `--mode` (`WOULD_COMMENT`, `WOULD_FP`, `WOULD_APPROVE`, `WOULD_FP+APPROVE`) without writing to Veracode. |
 | `--from-plan FILE` | - | Execute `--mode` on a reviewed `*_plan.json` (see [Write Rules](#write-rules)). |
 | `--mitigation-action ACTION` | `FP` | `FP`, `BYENV`, `BYDESIGN`, `ACCEPTRISK`. |
 | `--max-mutations N` | - | Cap on POST requests in one run. |
@@ -209,7 +213,7 @@ The output, plan, reconciliation and `--from-plan` paths must all differ (otherw
 
 | File | Content |
 |---|---|
-| `<output>.csv` | One row per finding: versions, classification, confidence, VEX/RHSA/OSV evidence, existing annotation status, planned action, skip reason, execution status, comment. |
+| `<output>.csv` | One row per finding: versions, classification, confidence, evidence source, plain-text decision summary, VEX/RHSA/OSV evidence, existing annotation status, planned action, skip reason, execution status, comment. |
 | `<output>_plan.json` | Plan for `--from-plan`, with run `status`, mitigation action and filters. |
 | `<output>_reconciliation.csv` | Per app/context: expected vs. retrieved findings, detected products, status `OK`, `NO_SCAN`, `MISMATCH`, `DEGRADED` (evidence unavailable), `FAILED`, `NOT_PROCESSED`. |
 | `<cache_dir>/commented_ledger.json` | Findings already commented by `--mode comment`. Locked while updated, so runs can share one cache dir. A corrupt ledger exits `2` in comment mode. |
