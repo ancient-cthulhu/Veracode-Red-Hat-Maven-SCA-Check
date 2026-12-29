@@ -132,6 +132,19 @@ def _name_list(text: str) -> list[str]:
     return names
 
 
+def _split_targets(entries: list[str]) -> tuple[list[str], list[str]]:
+    guids: list[str] = []
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in entries:
+        item = raw.strip()
+        if not item or item.lower() in seen:
+            continue
+        seen.add(item.lower())
+        (guids if RE_UUID.match(item) else names).append(item)
+    return guids, names
+
+
 def parse_apps_file(path: Path) -> tuple[list[str], list[str]]:
     data = path.read_bytes()
     encoding = "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
@@ -166,6 +179,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     scope = p.add_argument_group("Scope and Filtering")
     app_grp = scope.add_mutually_exclusive_group()
+    app_grp.add_argument(
+        "--app",
+        type=_name_list,
+        help="Comma-separated Veracode application names or GUIDs (auto-detected).",
+    )
     app_grp.add_argument(
         "--app-name",
         type=_name_list,
@@ -546,6 +564,8 @@ def _build_config(args: argparse.Namespace, cache_dir: Path) -> RunConfig:
 
 
 def _read_apps_file(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    if getattr(args, "app", None):
+        return _split_targets(args.app)
     if not args.apps_file:
         return [], []
     path = Path(args.apps_file).resolve()
@@ -678,7 +698,7 @@ def select_applications(
     missing: list[str] = []
     if args.app_guid:
         apps = _apps_by_guid(client, [args.app_guid], missing)
-    elif args.apps_file:
+    elif args.apps_file or getattr(args, "app", None):
         apps = _apps_by_guid(client, prepared.file_guids, missing)
         if prepared.file_names:
             named = client.list_applications(app_names=prepared.file_names, page_size=args.page_size)
@@ -774,7 +794,7 @@ def _plan_filters_from_args(args: argparse.Namespace, prepared: Prepared) -> dic
     filters: dict[str, Any] = {"app_guid_filter": args.app_guid, "app_guids_filter": None, "app_names_filter": None}
     if args.app_name:
         filters["app_names_filter"] = frozenset(n.lower() for n in args.app_name)
-    elif args.apps_file:
+    elif args.apps_file or getattr(args, "app", None):
         if prepared.file_guids:
             filters["app_guids_filter"] = frozenset(g.lower() for g in prepared.file_guids)
         if prepared.file_names:
